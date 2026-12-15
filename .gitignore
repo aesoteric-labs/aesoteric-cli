@@ -1,0 +1,11 @@
+node_modules/
+**/dist/
+!packages/action/dist/
+packages/action/dist/*
+!packages/action/dist/bin.js
+*.tsbuildinfo
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+coverage/

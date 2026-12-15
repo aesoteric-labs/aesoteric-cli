@@ -1,0 +1,1267 @@
+import fs from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import {
+  DEFAULT_AESOTERIC_BASE_URL,
+  DEFAULT_AESOTERIC_MODEL,
+  DEFAULT_EFFORT,
+  DEFAULT_FINDER_CONCURRENCY,
+  DEFAULT_INLINE_DIFF_MAX_CHARS,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MAX_TURNS_FINDER,
+  DEFAULT_MAX_TURNS_VERIFIER,
+  DEFAULT_MIN_CONFIDENCE,
+  DEFAULT_PER_TURN_TIMEOUT_MS,
+  DEFAULT_PREWARM_FALLBACK_MS,
+  DEFAULT_REVIEW_TIMEOUT_MS,
+  DEFAULT_STREAM_TIMEOUT_MS,
+  DEFAULT_TEMPERATURE,
+  DEFAULT_TOP_P,
+  DEFAULT_VERIFIER_CONCURRENCY,
+  GitDiffContextSource,
+  GitHubPrContextSource,
+  LOCAL_TENANT_SCOPE,
+  LocalSqliteStore,
+  UltrareviewBundleContextSource,
+  assertWriteAuthorized,
+  buildFixFindingsPrompt,
+  buildSharedUserPrPrefix,
+  buildTrustedSystemPrompt,
+  canonicalFindingToPipeline,
+  createLocalWriteAuthorization,
+  formatAgentNdjsonEvent,
+  formatSarifJson,
+  formatStrippedPathsNotice,
+  generateThreatModel,
+  hasFindingsAtOrAboveSeverity,
+  isFindingSeverity,
+  remediateFindings,
+  runAesotericReview,
+  runAgentWorkflow,
+  runReviewWorkflow,
+  runUltrareviewWorkflow,
+  scanRepository,
+  triageExternalAlert,
+  validateFindingsInSandbox,
+  type Finding,
+  type FindingSeverity,
+  type PipelineFinding,
+  type ReasoningEffort,
+  type ReviewLevelSetting,
+  type SandboxValidationReport,
+  type SimpleJsonSchema,
+  type WriteTargetKind,
+} from "@aesoteric/core";
+import { loadCliConfig, resolveEffectiveSettings, saveCliConfig } from "../config/index.js";
+import { EXIT_ERROR, EXIT_FAIL_ON, EXIT_OK, EXIT_SIGINT } from "../exit-codes.js";
+
+export type CliSubcommand =
+  | "login"
+  | "review"
+  | "ultrareview"
+  | "agent"
+  | "fix"
+  | "security"
+  | "threat-model"
+  | "scan"
+  | "validate"
+  | "remediate"
+  | "triage-alert";
+
+export const CLI_SUBCOMMANDS: readonly CliSubcommand[] = [
+  "login",
+  "review",
+  "ultrareview",
+  "agent",
+  "fix",
+  "security",
+  "threat-model",
+  "scan",
+  "validate",
+  "remediate",
+  "triage-alert",
+];
+
+export interface CliIo {
+  stdout?: (chunk: string) => void;
+  stderr?: (chunk: string) => void;
+}
+
+export function resolveCliSubcommand(argv: readonly string[]): {
+  subcommand: CliSubcommand;
+  rest: string[];
+  explicit: boolean;
+} {
+  const first = argv[0];
+  if (first && (CLI_SUBCOMMANDS as readonly string[]).includes(first)) {
+    return {
+      subcommand: first as CliSubcommand,
+      rest: argv.slice(1),
+      explicit: true,
+    };
+  }
+  return {
+    subcommand: "review",
+    rest: [...argv],
+    explicit: false,
+  };
+}
+
+export function parsePositiveIntFlag(
+  name: string,
+  raw: string | undefined,
+  bounds?: { min?: number; max?: number },
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${name}: value must not be empty`);
+  }
+  const parsed = Number(trimmed);
+  const min = bounds?.min ?? 1;
+  const max = bounds?.max ?? Number.MAX_SAFE_INTEGER;
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+    const rangeDesc = bounds?.max !== undefined ? `${min}..${max}` : `>= ${min}`;
+    throw new Error(`Invalid ${name}: ${JSON.stringify(raw)} (expected finite integer in range ${rangeDesc})`);
+  }
+  return parsed;
+}
+
+function parseEffort(val: string | undefined, fallback: ReasoningEffort): ReasoningEffort {
+  const chosen = val ?? fallback;
+  const allowed: ReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"];
+  if (!allowed.includes(chosen as ReasoningEffort)) {
+    throw new Error(`Invalid reasoning effort: ${chosen}`);
+  }
+  return chosen as ReasoningEffort;
+}
+
+function parseLevel(val: string | undefined): ReviewLevelSetting {
+  if (!val) return "auto";
+  const allowed: ReviewLevelSetting[] = ["auto", "quick", "standard", "deep"];
+  if (!allowed.includes(val as ReviewLevelSetting)) {
+    throw new Error(`Invalid review level: ${val} (expected auto|quick|standard|deep)`);
+  }
+  return val as ReviewLevelSetting;
+}
+
+function parseFailOn(val: string | undefined): FindingSeverity | undefined {
+  if (!val) return undefined;
+  const lower = val.trim().toLowerCase();
+  if (!isFindingSeverity(lower)) {
+    throw new Error(`Invalid --fail-on severity: ${val} (expected critical|high|medium|low|info)`);
+  }
+  return lower;
+}
+
+function writeOutputFile(filePath: string, content: string): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, content, "utf8");
+}
+
+export function formatUnifiedHelp(): string {
+  return [
+    "Aesoteric CLI — Open-Source Multi-Agent Code Review, Automation & Daybreak Security",
+    "",
+    "Usage:",
+    "  aesoteric <command> [options]",
+    "",
+    "Commands:",
+    "  login                              Configure API key, base URL, and defaults (~/.config/aesoteric/config.json)",
+    "  review [options]                   Multi-agent code & security review (--uncommitted | --base | --commit | --pr | --base..--head)",
+    "  ultrareview [options]              Deep multi-rollout review with secret-scanned bundle & optional sandbox PoC",
+    "  agent --prompt <text> [options]    General read-only or write-authorized agent loop (--json-schema, --write)",
+    "  fix --session <id> [options]       Apply & verify fixes for findings saved from a previous review session",
+    "  security <subcommand> [options]    Daybreak security workflows: threat-model | scan | validate | remediate | triage-alert",
+    "",
+    "Exit Codes:",
+    "  0    Success (no --fail-on threshold breached)",
+    "  1    Runtime, argument, authorization, or configuration error",
+    "  2    --fail-on <severity> threshold breached",
+    "  130  Interrupted (SIGINT / SIGTERM)",
+    "",
+    `Sampling defaults: model=${DEFAULT_AESOTERIC_MODEL}, temp=${DEFAULT_TEMPERATURE}, top_p=${DEFAULT_TOP_P}, max_tokens=${DEFAULT_MAX_TOKENS}`,
+  ].join("\n");
+}
+
+function reviewUsage(): string {
+  return [
+    "Usage: aesoteric review [options]",
+    "",
+    "Targets (choose one):",
+    "  --uncommitted                Review uncommitted changes against HEAD",
+    "  --base <ref>                 Review changes from <ref>..HEAD (or <ref>..--head when --head is given)",
+    "  --commit <sha>               Review a single commit (<sha>~1..<sha>)",
+    "  --pr <number>                Review a GitHub PR (uses local gh CLI into ephemeral worktree when --head omitted)",
+    "  --repo <path>                Path to git repository (default: current directory)",
+    "  --head <sha>                 Explicit head commit SHA/ref (with --base for range review)",
+    "",
+    "Output & Automation:",
+    "  --json                       Print canonical ReviewReport JSON to stdout",
+    "  --sarif                      Print deterministic SARIF 2.1.0 JSON to stdout",
+    "  --agent                      Emit NDJSON progress + Finding events (clean stderr)",
+    "  --prompt-only                Print assembled trusted system + untrusted snapshot prompt without calling LLM",
+    "  --fail-on <severity>         Exit with code 2 if any finding >= critical|high|medium|low|info",
+    "  --out-md <path>              Write Markdown review to file",
+    "  --out-json <path>            Write full structured JSON result + telemetry to file",
+    "  --out-sarif <path>           Write SARIF 2.1.0 report to file",
+    "  --session <id>               Explicit session ID for LocalSqliteStore",
+    "  --ephemeral                  Delete local checkpoints & session findings on exit",
+    "  --fix                        Apply fixes after review (local targets only; refused on --pr unless --sandbox)",
+    "  --sandbox                    Run --fix or PoC validation inside air-gapped DockerSandboxRunner (--network=none)",
+    "",
+    "Review & Model Options:",
+    "  --title <text>               PR or review title",
+    "  --body <text>                PR description text",
+    "  --body-file <path>           Read PR description from a file",
+    `  --model <id>                 Model ID (default: ${DEFAULT_AESOTERIC_MODEL})`,
+    `  --base-url <url>             API base URL (default: ${DEFAULT_AESOTERIC_BASE_URL})`,
+    "  --level <mode>               auto|quick|standard|deep (default: auto)",
+    `  --effort <lvl>               Unified effort: none|low|medium|high|xhigh|max (default: ${DEFAULT_EFFORT})`,
+    "  --finder-effort <lvl>        Override Finder effort",
+    "  --verifier-effort <lvl>      Override Verifier effort",
+    `  --min-confidence <0-100>     Minimum verifier confidence (default: ${DEFAULT_MIN_CONFIDENCE})`,
+    `  --finder-concurrency <n>     Max concurrent Finders (default: ${DEFAULT_FINDER_CONCURRENCY})`,
+    `  --verifier-concurrency <n>   Max concurrent Verifiers (default: ${DEFAULT_VERIFIER_CONCURRENCY})`,
+    `  --max-tokens <n>             Max output tokens per turn (default: ${DEFAULT_MAX_TOKENS})`,
+    `  --max-turns-finder <n>       Max turns per Finder (default: ${DEFAULT_MAX_TURNS_FINDER})`,
+    `  --max-turns-verifier <n>     Max turns per Verifier (default: ${DEFAULT_MAX_TURNS_VERIFIER})`,
+    `  --inline-diff-max-chars <n>  Diff inline threshold (default: ${DEFAULT_INLINE_DIFF_MAX_CHARS})`,
+    `  --per-turn-timeout-ms <ms>   Per-turn timeout ms (default: ${DEFAULT_PER_TURN_TIMEOUT_MS})`,
+    `  --stream-timeout-ms <ms>     Idle-chunk stream timeout ms (default: ${DEFAULT_STREAM_TIMEOUT_MS})`,
+    `  --timeout-ms <ms>            Overall wall-clock timeout ms (default: ${DEFAULT_REVIEW_TIMEOUT_MS})`,
+    `  --stagger-ms <ms>            Pre-warm fallback barrier ms (default: ${DEFAULT_PREWARM_FALLBACK_MS})`,
+    "  --no-triage                  Disable Stage 0 dynamic Triage",
+    "  --no-multi-rollout           Disable dual-rollout consensus",
+    "  --no-tie-breaker             Disable Stage 2B Adversarial Tie-Breaker",
+    "  --threat-model <path>        Override THREAT_MODEL.md path",
+    "  --static-check               Run optional read-only static analyzers (e.g. ruff)",
+    "  --validate-sandbox           Validate high-signal findings in air-gapped Docker sandbox",
+    "  --remediate                  Generate sandbox-verified remediation patches",
+    "  --sandbox-image <img:tag>    Explicit Docker sandbox image",
+    "  --out-dir <dir>              Directory for generated .patch files",
+    "  --strict-zdr                 Send x-prompt-cache-retention: none",
+    "  --verbose                    Log verbose telemetry to stderr",
+    "  --help, -h                   Show this help",
+  ].join("\n");
+}
+
+async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const { values } = parseArgs({
+    args,
+    options: {
+      "api-key": { type: "string" },
+      "base-url": { type: "string" },
+      model: { type: "string" },
+      effort: { type: "string" },
+      config: { type: "string" },
+      show: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(
+      [
+        "Usage: aesoteric login --api-key <key> [--base-url <url>] [--model <id>] [--effort <lvl>]",
+        "       aesoteric login --show",
+      ].join("\n") + "\n",
+    );
+    return EXIT_OK;
+  }
+
+  if (values.show) {
+    const cfg = loadCliConfig(values.config);
+    const masked = {
+      ...cfg,
+      ...(cfg.apiKey ? { apiKey: `${cfg.apiKey.slice(0, 6)}...(${cfg.apiKey.length} chars)` } : {}),
+    };
+    out(JSON.stringify(masked, null, 2) + "\n");
+    return EXIT_OK;
+  }
+
+  const apiKey = values["api-key"]?.trim() || process.env.AESOTERIC_API_KEY?.trim();
+  if (!apiKey && !values["base-url"] && !values.model && !values.effort) {
+    throw new Error("Provide --api-key <key> (or set AESOTERIC_API_KEY) to save credentials.");
+  }
+
+  const savedPath = saveCliConfig(
+    {
+      ...(apiKey ? { apiKey } : {}),
+      ...(values["base-url"] ? { baseUrl: values["base-url"] } : {}),
+      ...(values.model ? { model: values.model } : {}),
+      ...(values.effort ? { effort: parseEffort(values.effort, DEFAULT_EFFORT) } : {}),
+    },
+    values.config,
+  );
+  out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+  return EXIT_OK;
+}
+
+async function runReviewCommand(
+  args: string[],
+  explicitSubcommand: boolean,
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const errOut = io.stderr ?? ((s: string) => process.stderr.write(s));
+
+  if (!explicitSubcommand && (args.length === 0 || args.includes("--help") || args.includes("-h"))) {
+    out(formatUnifiedHelp() + "\n");
+    return EXIT_OK;
+  }
+
+  const { values } = parseArgs({
+    args,
+    options: {
+      repo: { type: "string" },
+      uncommitted: { type: "boolean", default: false },
+      base: { type: "string" },
+      head: { type: "string" },
+      commit: { type: "string" },
+      pr: { type: "string" },
+      title: { type: "string" },
+      body: { type: "string" },
+      "body-file": { type: "string" },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      level: { type: "string" },
+      effort: { type: "string" },
+      "finder-effort": { type: "string" },
+      "verifier-effort": { type: "string" },
+      "min-confidence": { type: "string" },
+      "finder-concurrency": { type: "string" },
+      "verifier-concurrency": { type: "string" },
+      "max-tokens": { type: "string" },
+      "max-turns-finder": { type: "string" },
+      "max-turns-verifier": { type: "string" },
+      "inline-diff-max-chars": { type: "string" },
+      "per-turn-timeout-ms": { type: "string" },
+      "stream-timeout-ms": { type: "string" },
+      "timeout-ms": { type: "string" },
+      "stagger-ms": { type: "string" },
+      "no-triage": { type: "boolean", default: false },
+      "no-multi-rollout": { type: "boolean", default: false },
+      "no-tie-breaker": { type: "boolean", default: false },
+      "threat-model": { type: "string" },
+      "static-check": { type: "boolean", default: false },
+      "validate-sandbox": { type: "boolean", default: false },
+      remediate: { type: "boolean", default: false },
+      fix: { type: "boolean", default: false },
+      sandbox: { type: "boolean", default: false },
+      "sandbox-image": { type: "string" },
+      "out-dir": { type: "string" },
+      "strict-zdr": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+      sarif: { type: "boolean", default: false },
+      agent: { type: "boolean", default: false },
+      "prompt-only": { type: "boolean", default: false },
+      "fail-on": { type: "string" },
+      session: { type: "string" },
+      ephemeral: { type: "boolean", default: false },
+      "out-md": { type: "string" },
+      "out-json": { type: "string" },
+      "out-sarif": { type: "string" },
+      verbose: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(reviewUsage() + "\n");
+    return EXIT_OK;
+  }
+
+  const failOn = parseFailOn(values["fail-on"]);
+  const prNumber = parsePositiveIntFlag("--pr", values.pr, { min: 1 });
+  const repoPath = path.resolve(values.repo ?? process.cwd());
+  const isRemotePrTarget = Boolean(prNumber && !values.head);
+
+  // Enforce write-actor gate BEFORE running anything when --fix is requested.
+  // Host working-tree edits via runAgentWorkflow are NEVER permitted on remote PR targets;
+  // `--pr <n> --fix --sandbox` runs strictly inside air-gapped Docker remediation (emitting .patch files).
+  if (values.fix) {
+    const targetKind: WriteTargetKind = isRemotePrTarget
+      ? "pr"
+      : values.commit
+        ? "commit"
+        : values.base
+          ? "base"
+          : "uncommitted";
+    if (isRemotePrTarget && !values.sandbox) {
+      assertWriteAuthorized(
+        createLocalWriteAuthorization({
+          targetKind: "pr",
+          sandboxed: false,
+        }),
+      );
+    } else if (!isRemotePrTarget) {
+      assertWriteAuthorized(
+        createLocalWriteAuthorization({
+          targetKind,
+          sandboxed: false,
+        }),
+      );
+    }
+  }
+
+  const prBody = values["body-file"]
+    ? fs.readFileSync(path.resolve(values["body-file"]), "utf8")
+    : (values.body ?? "");
+
+  // Build ContextSource
+  const source =
+    values.base && values.head
+      ? new GitDiffContextSource({
+          repoPath,
+          target: { mode: "range", baseSha: values.base, headSha: values.head },
+          title: values.title,
+          body: prBody,
+          prNumber,
+          threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+          staticCheck: values["static-check"] ?? false,
+        })
+      : isRemotePrTarget
+        ? new GitHubPrContextSource({
+            repoPath,
+            prNumber: prNumber!,
+            threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+            staticCheck: values["static-check"] ?? false,
+          })
+        : values.commit
+          ? new GitDiffContextSource({
+              repoPath,
+              target: { mode: "commit", commitSha: values.commit },
+              title: values.title,
+              body: prBody,
+              prNumber,
+              threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+              staticCheck: values["static-check"] ?? false,
+            })
+          : values.base
+            ? new GitDiffContextSource({
+                repoPath,
+                target: { mode: "base", baseRef: values.base },
+                title: values.title,
+                body: prBody,
+                prNumber,
+                threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+                staticCheck: values["static-check"] ?? false,
+              })
+            : new GitDiffContextSource({
+                repoPath,
+                target: { mode: "uncommitted" },
+                title: values.title,
+                body: prBody,
+                prNumber,
+                threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+                staticCheck: values["static-check"] ?? false,
+              });
+
+  if (values["prompt-only"]) {
+    const snap = await source.load();
+    try {
+      if (!snap.prSnapshot) {
+        throw new Error("Unable to build prompt snapshot for target.");
+      }
+      const inlineMax =
+        parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 }) ??
+        DEFAULT_INLINE_DIFF_MAX_CHARS;
+      const sys = buildTrustedSystemPrompt(snap.prSnapshot);
+      const user = buildSharedUserPrPrefix(snap.prSnapshot, inlineMax);
+      out(`=== SYSTEM PROMPT ===\n${sys}\n\n=== SHARED USER SNAPSHOT ===\n${user}\n`);
+      return EXIT_OK;
+    } finally {
+      if (snap.cleanup) await snap.cleanup();
+    }
+  }
+
+  const effective = resolveEffectiveSettings({
+    baseUrl: values["base-url"],
+    model: values.model,
+    effort: values.effort as ReasoningEffort | undefined,
+  });
+  const unifiedEffort = parseEffort(values.effort, effective.effort);
+  const finderEffort = parseEffort(values["finder-effort"], unifiedEffort);
+  const verifierEffort = parseEffort(values["verifier-effort"], unifiedEffort);
+
+  const store = values.ephemeral ? undefined : new LocalSqliteStore();
+  const emitAgent = (ev: Parameters<typeof formatAgentNdjsonEvent>[0]) => {
+    if (values.agent) out(formatAgentNdjsonEvent(ev));
+  };
+
+  try {
+    const sessionId = values.session?.trim() || `rev-${Date.now().toString(36)}`;
+    emitAgent({
+      type: "start",
+      sessionId,
+      mode: "review",
+      timestamp: new Date().toISOString(),
+    });
+
+    const reviewOut = await runReviewWorkflow({
+      source,
+      stateStore: store,
+      scope: LOCAL_TENANT_SCOPE,
+      sessionId,
+      ephemeral: values.ephemeral ?? false,
+      apiKey: effective.apiKey,
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      level: parseLevel(values.level),
+      effort: unifiedEffort,
+      finderEffort,
+      verifierEffort,
+      minConfidence: parsePositiveIntFlag("--min-confidence", values["min-confidence"], { min: 0, max: 100 }),
+      finderConcurrency: parsePositiveIntFlag("--finder-concurrency", values["finder-concurrency"], { min: 1, max: 64 }),
+      verifierConcurrency: parsePositiveIntFlag("--verifier-concurrency", values["verifier-concurrency"], { min: 1, max: 64 }),
+      maxTokensPerTurn: parsePositiveIntFlag("--max-tokens", values["max-tokens"], { min: 1 }),
+      maxTurnsFinder: parsePositiveIntFlag("--max-turns-finder", values["max-turns-finder"], { min: 1, max: 5000 }),
+      maxTurnsVerifier: parsePositiveIntFlag("--max-turns-verifier", values["max-turns-verifier"], { min: 1, max: 5000 }),
+      inlineDiffMaxChars: parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 }),
+      perTurnTimeoutMs: parsePositiveIntFlag("--per-turn-timeout-ms", values["per-turn-timeout-ms"], { min: 1 }),
+      streamTimeoutMs: parsePositiveIntFlag("--stream-timeout-ms", values["stream-timeout-ms"], { min: 1 }),
+      reviewTimeoutMs: parsePositiveIntFlag("--timeout-ms", values["timeout-ms"], { min: 1 }),
+      staggerMs: parsePositiveIntFlag("--stagger-ms", values["stagger-ms"], { min: 0 }),
+      enableTriage: !values["no-triage"],
+      enableMultiRollout: !values["no-multi-rollout"],
+      enableTieBreaker: !values["no-tie-breaker"],
+      threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+      staticCheck: values["static-check"] ?? false,
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+
+    let sandboxValidationReport: SandboxValidationReport | undefined;
+    if (values["validate-sandbox"] && reviewOut.rawResult.findings.length > 0 && !abortSignal?.aborted) {
+      sandboxValidationReport = await validateFindingsInSandbox({
+        repoPath,
+        headSha: values.head,
+        findings: reviewOut.rawResult.findings,
+        sandboxImage: values["sandbox-image"],
+        apiKey: effective.apiKey,
+        modelId: effective.model,
+        baseUrl: effective.baseUrl,
+        effort: unifiedEffort,
+        strictZdr: values["strict-zdr"] ?? false,
+        abortSignal,
+        verbose: values.verbose ?? false,
+      });
+    }
+
+    let remediationReport;
+    if (values.remediate && reviewOut.rawResult.findings.length > 0 && !abortSignal?.aborted) {
+      remediationReport = await remediateFindings({
+        repoPath,
+        headSha: values.head,
+        findings: reviewOut.rawResult.findings,
+        validationReport: sandboxValidationReport,
+        sandboxImage: values["sandbox-image"],
+        outDir: values["out-dir"],
+        apiKey: effective.apiKey,
+        modelId: effective.model,
+        baseUrl: effective.baseUrl,
+        effort: unifiedEffort,
+        strictZdr: values["strict-zdr"] ?? false,
+        abortSignal,
+        verbose: values.verbose ?? false,
+      });
+    }
+
+    if (values.fix && reviewOut.report.findings.length > 0 && !abortSignal?.aborted) {
+      if (isRemotePrTarget) {
+        if (!values.sandbox) {
+          assertWriteAuthorized(
+            createLocalWriteAuthorization({ targetKind: "pr", sandboxed: false }),
+          );
+        }
+        // Genuine Docker --network=none sandboxed remediation (never touches host working tree)
+        if (!remediationReport) {
+          remediationReport = await remediateFindings({
+            repoPath,
+            headSha: reviewOut.snapshot.headSha === "WORKTREE" ? undefined : reviewOut.snapshot.headSha,
+            findings: reviewOut.rawResult.findings,
+            validationReport: sandboxValidationReport,
+            sandboxImage: values["sandbox-image"],
+            outDir: values["out-dir"],
+            apiKey: effective.apiKey,
+            modelId: effective.model,
+            baseUrl: effective.baseUrl,
+            effort: unifiedEffort,
+            strictZdr: values["strict-zdr"] ?? false,
+            abortSignal,
+            verbose: values.verbose ?? false,
+          });
+        }
+      } else {
+        const targetKind: WriteTargetKind = values.commit
+          ? "commit"
+          : values.base
+            ? "base"
+            : "uncommitted";
+        await runAgentWorkflow({
+          repoPath,
+          prompt: buildFixFindingsPrompt(reviewOut.report.findings),
+          writeAuthorization: createLocalWriteAuthorization({
+            targetKind,
+            sandboxed: false,
+          }),
+          apiKey: effective.apiKey,
+          modelId: effective.model,
+          baseUrl: effective.baseUrl,
+          effort: unifiedEffort,
+          strictZdr: values["strict-zdr"] ?? false,
+          abortSignal,
+        });
+      }
+    }
+
+    // Eval-harness compatible JSON payload: includes canonical findings (`canonicalFindings`, `report`)
+    // AND preserves top-level `findings` / `telemetry` / `markdown` expected by `aesoteric-review-eval`.
+    const outJsonPayload = {
+      ...reviewOut.rawResult,
+      sessionId: reviewOut.sessionId,
+      report: reviewOut.report,
+      ...(prNumber ? { prNumber } : {}),
+      ...(sandboxValidationReport ? { sandboxValidationReport } : {}),
+      ...(remediationReport ? { remediationReport } : {}),
+    };
+
+    if (values["out-json"]) {
+      writeOutputFile(values["out-json"], JSON.stringify(outJsonPayload, null, 2) + "\n");
+    }
+    if (values["out-sarif"]) {
+      writeOutputFile(values["out-sarif"], formatSarifJson(reviewOut.report.findings));
+    }
+    if (values["out-md"]) {
+      writeOutputFile(values["out-md"], reviewOut.report.markdown);
+    }
+
+    if (values.agent) {
+      for (const f of reviewOut.report.findings) {
+        emitAgent({ type: "finding", finding: f });
+      }
+      emitAgent({ type: "result", report: reviewOut.report });
+    } else if (values.sarif) {
+      out(formatSarifJson(reviewOut.report.findings));
+    } else if (values.json) {
+      out(JSON.stringify(reviewOut.report, null, 2) + "\n");
+    } else if (!values["out-md"]) {
+      out(reviewOut.report.markdown + "\n");
+    }
+
+    if (!values.agent) {
+      const u = reviewOut.report.telemetry.totalUsage;
+      errOut(
+        `[aesoteric] Done in ${(reviewOut.report.telemetry.totalDurationMs / 1000).toFixed(1)}s | ` +
+          `session=${reviewOut.sessionId} level=${reviewOut.report.telemetry.reviewLevel} | ` +
+          `findings=${reviewOut.report.findings.length} | ` +
+          `cached=${(u.cacheHitRate * 100).toFixed(1)}% cost=$${u.costUsd.toFixed(4)}\n`,
+      );
+    }
+
+    if (failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, failOn)) {
+      return EXIT_FAIL_ON;
+    }
+    return EXIT_OK;
+  } finally {
+    if (store) await store.close();
+  }
+}
+
+async function runUltrareviewCommand(
+  args: string[],
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const errOut = io.stderr ?? ((s: string) => process.stderr.write(s));
+
+  const { values } = parseArgs({
+    args,
+    options: {
+      repo: { type: "string" },
+      base: { type: "string" },
+      note: { type: "string" },
+      "validate-sandbox": { type: "boolean", default: false },
+      "sandbox-image": { type: "string" },
+      json: { type: "boolean", default: false },
+      sarif: { type: "boolean", default: false },
+      "fail-on": { type: "string" },
+      "dry-run-bundle": { type: "boolean", default: false },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      effort: { type: "string" },
+      "strict-zdr": { type: "boolean", default: false },
+      ephemeral: { type: "boolean", default: false },
+      verbose: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(
+      [
+        "Usage: aesoteric ultrareview [--repo <path>] [--base <ref>] [--note <text>] [--validate-sandbox] [--json] [--sarif] [--fail-on <severity>]",
+        "       aesoteric ultrareview --dry-run-bundle  (run secret scanner & bundle size check without calling LLM)",
+      ].join("\n") + "\n",
+    );
+    return EXIT_OK;
+  }
+
+  const repoPath = path.resolve(values.repo ?? process.cwd());
+  const source = new UltrareviewBundleContextSource({
+    repoPath,
+    baseRef: values.base,
+    note: values.note,
+  });
+
+  if (values["dry-run-bundle"]) {
+    const snap = await source.load();
+    const notice = formatStrippedPathsNotice(snap.strippedPaths ?? []);
+    if (notice) errOut(notice + "\n");
+    out(
+      JSON.stringify(
+        {
+          kind: snap.kind,
+          bundleBytes: snap.bundleBytes ?? 0,
+          strippedPaths: snap.strippedPaths ?? [],
+          changedFiles: snap.prSnapshot?.changedFiles ?? [],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    return EXIT_OK;
+  }
+
+  const failOn = parseFailOn(values["fail-on"]);
+  const effective = resolveEffectiveSettings({
+    baseUrl: values["base-url"],
+    model: values.model,
+    effort: values.effort as ReasoningEffort | undefined,
+  });
+  const store = values.ephemeral ? undefined : new LocalSqliteStore();
+  try {
+    const ultraOut = await runUltrareviewWorkflow({
+      source,
+      stateStore: store,
+      ephemeral: values.ephemeral ?? false,
+      validateSandbox: values["validate-sandbox"] ?? false,
+      sandboxImage: values["sandbox-image"],
+      apiKey: effective.apiKey,
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      effort: parseEffort(values.effort, effective.effort),
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+
+    const notice = formatStrippedPathsNotice(ultraOut.snapshot.strippedPaths ?? []);
+    if (notice) errOut(notice + "\n");
+
+    if (values.sarif) {
+      out(formatSarifJson(ultraOut.report.findings));
+    } else if (values.json) {
+      out(JSON.stringify(ultraOut.report, null, 2) + "\n");
+    } else {
+      out(ultraOut.report.markdown + "\n");
+    }
+
+    if (failOn && hasFindingsAtOrAboveSeverity(ultraOut.report.findings, failOn)) {
+      return EXIT_FAIL_ON;
+    }
+    return EXIT_OK;
+  } finally {
+    if (store) await store.close();
+  }
+}
+
+async function runAgentCommand(
+  args: string[],
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const { values } = parseArgs({
+    args,
+    options: {
+      repo: { type: "string" },
+      prompt: { type: "string" },
+      write: { type: "boolean", default: false },
+      "allow-bash": { type: "boolean", default: false },
+      "json-schema": { type: "string" },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      effort: { type: "string" },
+      "strict-zdr": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(
+      "Usage: aesoteric agent --prompt <text> [--repo <path>] [--write] [--allow-bash] [--json-schema <json-or-file>]\n",
+    );
+    return EXIT_OK;
+  }
+
+  if (!values.prompt) {
+    throw new Error("--prompt is required for `aesoteric agent`.");
+  }
+
+  let jsonSchema: SimpleJsonSchema | undefined;
+  if (values["json-schema"]) {
+    const raw = fs.existsSync(values["json-schema"])
+      ? fs.readFileSync(path.resolve(values["json-schema"]), "utf8")
+      : values["json-schema"];
+    jsonSchema = JSON.parse(raw) as SimpleJsonSchema;
+  }
+
+  const effective = resolveEffectiveSettings({
+    baseUrl: values["base-url"],
+    model: values.model,
+    effort: values.effort as ReasoningEffort | undefined,
+  });
+
+  const result = await runAgentWorkflow({
+    repoPath: path.resolve(values.repo ?? process.cwd()),
+    prompt: values.prompt,
+    writeAuthorization: values.write
+      ? createLocalWriteAuthorization({ targetKind: "local_repo", sandboxed: false })
+      : undefined,
+    allowBash: values["allow-bash"] ?? false,
+    jsonSchema,
+    apiKey: effective.apiKey,
+    modelId: effective.model,
+    baseUrl: effective.baseUrl,
+    effort: parseEffort(values.effort, effective.effort),
+    strictZdr: values["strict-zdr"] ?? false,
+    abortSignal,
+  });
+
+  out(JSON.stringify(result, null, 2) + "\n");
+  return EXIT_OK;
+}
+
+async function runFixCommand(
+  args: string[],
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const { values } = parseArgs({
+    args,
+    options: {
+      repo: { type: "string" },
+      session: { type: "string" },
+      "state-db": { type: "string" },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      effort: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out("Usage: aesoteric fix --session <id> [--repo <path>]\n");
+    return EXIT_OK;
+  }
+
+  if (!values.session) {
+    throw new Error("--session <id> is required for `aesoteric fix`.");
+  }
+
+  const store = new LocalSqliteStore(values["state-db"] ? { dbPath: values["state-db"] } : {});
+  try {
+    const findings = await store.getFindings(LOCAL_TENANT_SCOPE, values.session);
+    if (!findings || findings.length === 0) {
+      throw new Error(`No saved findings found for session '${values.session}'.`);
+    }
+
+    // Enforce session target provenance (fail-closed if session came from a remote PR or lacks provenance)
+    const sessionMeta = await store.getRecord<{
+      targetKind?: WriteTargetKind;
+      isRemoteUntrusted?: boolean;
+    }>(LOCAL_TENANT_SCOPE, "session_meta", values.session);
+    const provenanceTarget: WriteTargetKind =
+      sessionMeta?.isRemoteUntrusted || !sessionMeta?.targetKind
+        ? "pr"
+        : sessionMeta.targetKind;
+    const writeAuthorization = createLocalWriteAuthorization({
+      targetKind: provenanceTarget,
+      sandboxed: false,
+    });
+    assertWriteAuthorized(writeAuthorization);
+
+    const effective = resolveEffectiveSettings({
+      baseUrl: values["base-url"],
+      model: values.model,
+      effort: values.effort as ReasoningEffort | undefined,
+    });
+
+    const res = await runAgentWorkflow({
+      repoPath: path.resolve(values.repo ?? process.cwd()),
+      prompt: buildFixFindingsPrompt(findings),
+      writeAuthorization,
+      apiKey: effective.apiKey,
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      effort: parseEffort(values.effort, effective.effort),
+      abortSignal,
+    });
+
+    out(JSON.stringify(res, null, 2) + "\n");
+    return EXIT_OK;
+  } finally {
+    await store.close();
+  }
+}
+
+async function runSecuritySubcommand(
+  sub: "threat-model" | "scan" | "validate" | "remediate" | "triage-alert",
+  args: string[],
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+
+  if (sub === "threat-model") {
+    const { values } = parseArgs({
+      args,
+      options: {
+        repo: { type: "string" },
+        head: { type: "string" },
+        update: { type: "boolean", default: false },
+        since: { type: "string" },
+        full: { type: "boolean", default: false },
+        out: { type: "string" },
+        "json-out": { type: "string" },
+        effort: { type: "string" },
+        model: { type: "string" },
+        "base-url": { type: "string" },
+        "strict-zdr": { type: "boolean", default: false },
+        verbose: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+    });
+    if (values.help) {
+      out("Usage: aesoteric security threat-model --repo <path> [--update] [--out <path>]\n");
+      return EXIT_OK;
+    }
+    const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    const result = await generateThreatModel({
+      repoPath: path.resolve(values.repo ?? process.cwd()),
+      headSha: values.head,
+      mode: values.update ? "update" : "generate",
+      sinceSha: values.since,
+      full: values.full ?? false,
+      outputPath: values.out ? path.resolve(values.out) : undefined,
+      apiKey: effective.apiKey,
+      effort: parseEffort(values.effort, effective.effort),
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+    if (values["json-out"]) writeOutputFile(values["json-out"], JSON.stringify(result, null, 2) + "\n");
+    if (!values.out) out(result.markdown + "\n");
+    return EXIT_OK;
+  }
+
+  if (sub === "scan") {
+    const { values } = parseArgs({
+      args,
+      options: {
+        repo: { type: "string" },
+        head: { type: "string" },
+        "threat-model": { type: "string" },
+        "auto-threat-model": { type: "boolean", default: false },
+        subsystem: { type: "string", multiple: true },
+        "validate-sandbox": { type: "boolean", default: false },
+        remediate: { type: "boolean", default: false },
+        "sandbox-image": { type: "string" },
+        "min-confidence": { type: "string" },
+        out: { type: "string" },
+        "json-out": { type: "string" },
+        "out-dir": { type: "string" },
+        effort: { type: "string" },
+        model: { type: "string" },
+        "base-url": { type: "string" },
+        "strict-zdr": { type: "boolean", default: false },
+        verbose: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+    });
+    if (values.help) {
+      out("Usage: aesoteric security scan --repo <path> [--validate-sandbox] [--remediate]\n");
+      return EXIT_OK;
+    }
+    const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    const result = await scanRepository({
+      repoPath: path.resolve(values.repo ?? process.cwd()),
+      headSha: values.head,
+      threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+      autoGenerateThreatModel: values["auto-threat-model"] ?? false,
+      subsystems: values.subsystem,
+      validateSandbox: values["validate-sandbox"] ?? false,
+      remediate: values.remediate ?? false,
+      sandboxImage: values["sandbox-image"],
+      minConfidence: parsePositiveIntFlag("--min-confidence", values["min-confidence"], { min: 0, max: 100 }),
+      remediationOutDir: values["out-dir"] ? path.resolve(values["out-dir"]) : undefined,
+      apiKey: effective.apiKey,
+      effort: parseEffort(values.effort, effective.effort),
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+    if (values["json-out"]) writeOutputFile(values["json-out"], JSON.stringify(result, null, 2) + "\n");
+    if (values.out) writeOutputFile(values.out, result.markdown);
+    else out(result.markdown + "\n");
+    return EXIT_OK;
+  }
+
+  if (sub === "validate") {
+    const { values } = parseArgs({
+      args,
+      options: {
+        repo: { type: "string" },
+        head: { type: "string" },
+        report: { type: "string" },
+        "sandbox-image": { type: "string" },
+        all: { type: "boolean", default: false },
+        "json-out": { type: "string" },
+        effort: { type: "string" },
+        model: { type: "string" },
+        "base-url": { type: "string" },
+        "strict-zdr": { type: "boolean", default: false },
+        verbose: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+    });
+    if (values.help) {
+      out("Usage: aesoteric security validate --repo <path> --report <json> [--sandbox-image <img:tag>]\n");
+      return EXIT_OK;
+    }
+    if (!values.report) throw new Error("--report <json> is required for `validate`.");
+    const parsed = JSON.parse(fs.readFileSync(path.resolve(values.report), "utf8")) as {
+      findings?: Array<PipelineFinding | Finding>;
+    };
+    const pipelineFindings: PipelineFinding[] = (parsed.findings ?? []).map((f) =>
+      "path" in f ? f : canonicalFindingToPipeline(f),
+    );
+    const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    const report = await validateFindingsInSandbox({
+      repoPath: path.resolve(values.repo ?? process.cwd()),
+      headSha: values.head,
+      findings: pipelineFindings,
+      validateAll: values.all ?? false,
+      sandboxImage: values["sandbox-image"],
+      apiKey: effective.apiKey,
+      effort: parseEffort(values.effort, effective.effort),
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+    const json = JSON.stringify(report, null, 2) + "\n";
+    if (values["json-out"]) writeOutputFile(values["json-out"], json);
+    else out(json);
+    return EXIT_OK;
+  }
+
+  if (sub === "remediate") {
+    const { values } = parseArgs({
+      args,
+      options: {
+        repo: { type: "string" },
+        head: { type: "string" },
+        report: { type: "string" },
+        "sandbox-image": { type: "string" },
+        "out-dir": { type: "string" },
+        "json-out": { type: "string" },
+        all: { type: "boolean", default: false },
+        effort: { type: "string" },
+        model: { type: "string" },
+        "base-url": { type: "string" },
+        "strict-zdr": { type: "boolean", default: false },
+        verbose: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+    });
+    if (values.help) {
+      out("Usage: aesoteric security remediate --repo <path> --report <json> [--out-dir <dir>]\n");
+      return EXIT_OK;
+    }
+    if (!values.report) throw new Error("--report <json> is required for `remediate`.");
+    const parsed = JSON.parse(fs.readFileSync(path.resolve(values.report), "utf8")) as {
+      findings?: Array<PipelineFinding | Finding>;
+      sandboxValidationReport?: SandboxValidationReport;
+      results?: SandboxValidationReport["results"];
+      provenCount?: number;
+    };
+    const pipelineFindings: PipelineFinding[] | undefined = parsed.findings?.map((f) =>
+      "path" in f ? f : canonicalFindingToPipeline(f),
+    );
+    const validationReport: SandboxValidationReport | undefined =
+      parsed.sandboxValidationReport ??
+      (Array.isArray(parsed.results) && typeof parsed.provenCount === "number"
+        ? (parsed as unknown as SandboxValidationReport)
+        : undefined);
+    const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    const report = await remediateFindings({
+      repoPath: path.resolve(values.repo ?? process.cwd()),
+      headSha: values.head,
+      findings: pipelineFindings,
+      validationReport,
+      remediateAll: values.all ?? false,
+      sandboxImage: values["sandbox-image"],
+      outDir: values["out-dir"] ? path.resolve(values["out-dir"]) : undefined,
+      apiKey: effective.apiKey,
+      effort: parseEffort(values.effort, effective.effort),
+      modelId: effective.model,
+      baseUrl: effective.baseUrl,
+      strictZdr: values["strict-zdr"] ?? false,
+      abortSignal,
+      verbose: values.verbose ?? false,
+    });
+    const json = JSON.stringify(report, null, 2) + "\n";
+    if (values["json-out"]) writeOutputFile(values["json-out"], json);
+    else out(json);
+    return EXIT_OK;
+  }
+
+  // triage-alert
+  const { values } = parseArgs({
+    args,
+    options: {
+      repo: { type: "string" },
+      head: { type: "string" },
+      alert: { type: "string" },
+      "threat-model": { type: "string" },
+      "validate-sandbox": { type: "boolean", default: false },
+      remediate: { type: "boolean", default: false },
+      "sandbox-image": { type: "string" },
+      out: { type: "string" },
+      "json-out": { type: "string" },
+      "out-dir": { type: "string" },
+      effort: { type: "string" },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      "strict-zdr": { type: "boolean", default: false },
+      verbose: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+  if (values.help) {
+    out("Usage: aesoteric security triage-alert --repo <path> --alert <file>\n");
+    return EXIT_OK;
+  }
+  if (!values.alert) throw new Error("--alert <file> is required for `triage-alert`.");
+  const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+  const report = await triageExternalAlert({
+    repoPath: path.resolve(values.repo ?? process.cwd()),
+    headSha: values.head,
+    alertFilePath: path.resolve(values.alert),
+    threatModelPath: values["threat-model"] ? path.resolve(values["threat-model"]) : undefined,
+    validateSandbox: values["validate-sandbox"] ?? false,
+    remediate: values.remediate ?? false,
+    sandboxImage: values["sandbox-image"],
+    remediationOutDir: values["out-dir"] ? path.resolve(values["out-dir"]) : undefined,
+    apiKey: effective.apiKey,
+    effort: parseEffort(values.effort, effective.effort),
+    modelId: effective.model,
+    baseUrl: effective.baseUrl,
+    strictZdr: values["strict-zdr"] ?? false,
+    abortSignal,
+    verbose: values.verbose ?? false,
+  });
+  if (values["json-out"]) writeOutputFile(values["json-out"], JSON.stringify(report, null, 2) + "\n");
+  if (values.out) writeOutputFile(values.out, report.markdown);
+  else out(report.markdown + "\n");
+  return EXIT_OK;
+}
+
+export async function runCli(
+  argv: string[] = process.argv.slice(2),
+  options?: { abortSignal?: AbortSignal; io?: CliIo },
+): Promise<number> {
+  const io: CliIo = options?.io ?? {};
+  const errOut = io.stderr ?? ((s: string) => process.stderr.write(s));
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+
+  const { subcommand, rest, explicit } = resolveCliSubcommand(argv);
+  const ac = new AbortController();
+  let signalReceived: NodeJS.Signals | undefined;
+  const onSignal = (sig: NodeJS.Signals) => {
+    if (!ac.signal.aborted) {
+      signalReceived = sig;
+      ac.abort(new Error(`Interrupted by ${sig}`));
+    }
+  };
+  const combinedSignal = options?.abortSignal
+    ? AbortSignal.any([ac.signal, options.abortSignal])
+    : ac.signal;
+
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  try {
+    if (subcommand === "login") return await runLoginCommand(rest, io);
+    if (subcommand === "review") return await runReviewCommand(rest, explicit, io, combinedSignal);
+    if (subcommand === "ultrareview") return await runUltrareviewCommand(rest, io, combinedSignal);
+    if (subcommand === "agent") return await runAgentCommand(rest, io, combinedSignal);
+    if (subcommand === "fix") return await runFixCommand(rest, io, combinedSignal);
+    if (subcommand === "security") {
+      const nested = rest[0];
+      if (!nested || nested === "--help" || nested === "-h") {
+        out(
+          "Usage: aesoteric security <threat-model|scan|validate|remediate|triage-alert> [options]\n",
+        );
+        return EXIT_OK;
+      }
+      if (
+        nested !== "threat-model" &&
+        nested !== "scan" &&
+        nested !== "validate" &&
+        nested !== "remediate" &&
+        nested !== "triage-alert"
+      ) {
+        throw new Error(`Unknown security subcommand: ${nested}`);
+      }
+      return await runSecuritySubcommand(nested, rest.slice(1), io, combinedSignal);
+    }
+    return await runSecuritySubcommand(subcommand, rest, io, combinedSignal);
+  } catch (err) {
+    if (signalReceived) {
+      return EXIT_SIGINT;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    errOut(`Error: ${msg}\n`);
+    return EXIT_ERROR;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}
+
+export { runAesotericReview };

@@ -1,0 +1,137 @@
+name: "Aesoteric Code Review & Automation"
+description: "Multi-agent PR code review, structured automation, and interactive @aesoteric GitHub assistant powered by @aesoteric/core"
+author: "Aesoteric Labs"
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  api_key:
+    description: "Aesoteric API key (or set AESOTERIC_API_KEY in job env). Never hardcode secrets in workflows."
+    required: false
+  github_token:
+    description: "GitHub token for PR/issue comments, reviews, and actor permission verification."
+    required: false
+    default: ${{ github.token }}
+  mode:
+    description: "Execution mode: auto | review | agent | tag"
+    required: false
+    default: "auto"
+  prompt:
+    description: "Task prompt for agent mode (or extra review instructions)."
+    required: false
+    default: ""
+  json_schema:
+    description: "Optional JSON Schema string enforcing structured output in agent mode."
+    required: false
+    default: ""
+  trigger_phrase:
+    description: "Mention trigger phrase for interactive tag mode."
+    required: false
+    default: "@aesoteric"
+  label_trigger:
+    description: "Optional issue/PR label name that triggers tag mode."
+    required: false
+    default: ""
+  model:
+    description: "Model ID on the configured inference endpoint."
+    required: false
+    default: "DeepSeek-V4.1-Flash-1214-aeso"
+  base_url:
+    description: "OpenAI-compatible or Anthropic-compatible inference base URL."
+    required: false
+    default: "https://api.aesoteric.ai/v1"
+  effort:
+    description: "Unified reasoning effort: none | low | medium | high | xhigh | max"
+    required: false
+    default: "high"
+  level:
+    description: "Review depth level: auto | quick | standard | deep"
+    required: false
+    default: "auto"
+  fail_on:
+    description: "Exit with code 2 if any finding meets or exceeds severity: critical | high | medium | low | info"
+    required: false
+    default: ""
+  post_comment:
+    description: "Post or update sticky summary comment on the PR/issue."
+    required: false
+    default: "true"
+  post_inline_comments:
+    description: "Post diff-anchored inline PR review comments (with suggestion blocks) in review mode."
+    required: false
+    default: "true"
+  write_mode:
+    description: "Enable repository file edits in agent/tag mode (requires verified human actor with repo write access; never enabled on fork PRs)."
+    required: false
+    default: "false"
+  allow_bash:
+    description: "Allow bounded command execution when write_mode is true (requires verified write actor)."
+    required: false
+    default: "false"
+  allow_fork_prs:
+    description: "Allow read-only execution on cross-repository fork PRs (default: false). Write mode is ALWAYS refused on fork PRs."
+    required: false
+    default: "false"
+  allow_public_tag_mentions:
+    description: "Allow non-collaborator users to invoke read-only @aesoteric tag mode on public repos (default: false; requires write/maintain/admin collaborator permission)."
+    required: false
+    default: "false"
+  restrict_untrusted_prs:
+    description: "Restrict untrusted PRs to read-only review/commenting with strict nonce-framed inputs."
+    required: false
+    default: "true"
+  push_branch:
+    description: "Optional pinned non-default branch name for 1-click Create PR link / authorized write runs (rejects main/master and unsafe refs)."
+    required: false
+    default: ""
+  strict_zdr:
+    description: "Send x-prompt-cache-retention: none header on inference requests."
+    required: false
+    default: "false"
+  static_check:
+    description: "Run optional read-only static analysis overlay (e.g. ruff) before review."
+    required: false
+    default: "false"
+  threat_model:
+    description: "Optional path to an operator-provided THREAT_MODEL.md override."
+    required: false
+    default: ""
+  max_turns:
+    description: "Maximum LLM turns for agent/tag mode."
+    required: false
+    default: "40"
+  sarif_path:
+    description: "Optional file path to write SARIF 2.1.0 report in review mode."
+    required: false
+    default: ""
+  report_path:
+    description: "Optional file path to write full JSON review/agent report."
+    required: false
+    default: ""
+
+outputs:
+  mode:
+    description: "Resolved execution mode (review | agent | tag | skip)."
+  verdict:
+    description: "Review verdict (approve | request_changes | comment | completed | skipped)."
+  summary:
+    description: "Redacted summary of the review or agent run."
+  findings_count:
+    description: "Number of verified findings emitted in review mode."
+  findings_json:
+    description: "JSON array of canonical Finding objects emitted in review mode."
+  structured_output:
+    description: "Validated JSON string produced by agent mode when json_schema is configured."
+  sarif_path:
+    description: "Path to written SARIF 2.1.0 file, if enabled."
+  report_path:
+    description: "Path to written JSON report file, if enabled."
+  comment_url:
+    description: "URL of the posted or updated sticky GitHub comment, if posted."
+  create_pr_url:
+    description: "1-click GitHub Compare/Create PR URL when push_branch is set."
+
+runs:
+  using: "node24"
+  main: "dist/bin.js"

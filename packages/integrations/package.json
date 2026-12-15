@@ -1,0 +1,30 @@
+{
+  "name": "@aesoteric/integrations",
+  "version": "0.1.0",
+  "description": "Thin agent skills and rules for Pi, Claude Code, OpenCode, and Cursor invoking `aesoteric review --agent`",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aesoteric-labs/aesoteric-cli.git",
+    "directory": "packages/integrations"
+  },
+  "files": [
+    "dist",
+    "pi",
+    "claude-code",
+    "opencode",
+    "cursor",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "node --import tsx --test test/*.test.ts"
+  }
+}

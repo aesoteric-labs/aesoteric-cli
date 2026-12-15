@@ -1,0 +1,34 @@
+{
+  "name": "aesoteric-cli-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Open-source multi-agent code review, automation, and security engine (@aesoteric/core, @aesoteric/cli, @aesoteric/integrations)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aesoteric-labs/aesoteric-cli.git"
+  },
+  "homepage": "https://github.com/aesoteric-labs/aesoteric-cli#readme",
+  "bugs": {
+    "url": "https://github.com/aesoteric-labs/aesoteric-cli/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @aesoteric/core && npm run build -w @aesoteric/cli && npm run build -w @aesoteric/action && npm run build -w @aesoteric/integrations",
+    "typecheck": "npm run typecheck -w @aesoteric/core && npm run typecheck -w @aesoteric/cli && npm run typecheck -w @aesoteric/action && npm run typecheck -w @aesoteric/integrations",
+    "test": "npm run test -w @aesoteric/core && npm run test -w @aesoteric/cli && npm run test -w @aesoteric/action && npm run test -w @aesoteric/integrations",
+    "clean": "rm -rf packages/core/dist packages/cli/dist packages/action/dist packages/integrations/dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}

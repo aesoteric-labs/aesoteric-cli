@@ -1,0 +1,412 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+import { LocalSqliteStore, LOCAL_TENANT_SCOPE } from "@aesoteric/core";
+import {
+  CLI_SUBCOMMANDS,
+  EXIT_ERROR,
+  EXIT_FAIL_ON,
+  EXIT_OK,
+  formatUnifiedHelp,
+  loadCliConfig,
+  parsePositiveIntFlag,
+  resolveCliSubcommand,
+  runCli,
+  saveCliConfig,
+} from "../src/index.js";
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      GIT_AUTHOR_NAME: "CLI Test",
+      GIT_AUTHOR_EMAIL: "cli-test@aesoteric.ai",
+      GIT_COMMITTER_NAME: "CLI Test",
+      GIT_COMMITTER_EMAIL: "cli-test@aesoteric.ai",
+    },
+  }).trim();
+}
+
+function createTempRepo(): { repoPath: string; baseSha: string; headSha: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-cli-repo-"));
+  git(dir, ["init", "-b", "main"]);
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "calc.ts"), "export const sum = (a: number, b: number) => a + b;\n", "utf8");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-m", "base"]);
+  const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+  fs.writeFileSync(path.join(dir, "src", "calc.ts"), "export const sum = (a: number, b: number) => a - b;\n", "utf8");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-m", "bug"]);
+  const headSha = git(dir, ["rev-parse", "HEAD"]);
+
+  return {
+    repoPath: dir,
+    baseSha,
+    headSha,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function startMockReviewServer(): Promise<{ baseUrl: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const lastUser = [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+
+      let toolName = "submit_findings";
+      let toolArgs: unknown = {
+        findings: [
+          {
+            path: "src/calc.ts",
+            start_line: 1,
+            end_line: 1,
+            side: "RIGHT",
+            severity: "important",
+            category: "correctness",
+            title: "sum subtracts instead of adding",
+            explanation: "The change replaced `a + b` with `a - b`.",
+            evidence: "src/calc.ts:1 returns a - b",
+            suggested_fix: "export const sum = (a: number, b: number) => a + b;",
+          },
+        ],
+      };
+
+      if (lastUser.includes("Your Role: Stage 0")) {
+        toolName = "submit_triage";
+        toolArgs = {
+          review_level: "quick",
+          is_high_risk: false,
+          rationale: "Single-file bug fix review",
+          specialists: [
+            {
+              id: "correctness",
+              label: "Correctness",
+              focus_files: ["src/calc.ts"],
+              focus_prompt: "Check arithmetic logic",
+              is_security: false,
+              rollouts: 1,
+            },
+          ],
+        };
+      } else if (lastUser.includes("Your Role: Stage 2")) {
+        toolName = "submit_verification";
+        toolArgs = {
+          decision: "keep",
+          confidence: 95,
+          reason: "Confirmed subtraction bug in src/calc.ts:1",
+          finding: {
+            path: "src/calc.ts",
+            start_line: 1,
+            end_line: 1,
+            side: "RIGHT",
+            severity: "important",
+            category: "correctness",
+            title: "sum subtracts instead of adding",
+            explanation: "The change replaced `a + b` with `a - b`.",
+            evidence: "src/calc.ts:1 returns a - b",
+            suggested_fix: "export const sum = (a: number, b: number) => a + b;",
+          },
+        };
+      }
+
+      const callId = `call_${Math.random().toString(36).slice(2, 8)}`;
+      const sse = [
+        `data: ${JSON.stringify({
+          id: "chatcmpl-mock",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "mock-model",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: callId,
+                    type: "function",
+                    function: { name: toolName, arguments: JSON.stringify(toolArgs) },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+        `data: ${JSON.stringify({
+          id: "chatcmpl-mock",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "mock-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          usage: {
+            prompt_tokens: 1000,
+            completion_tokens: 120,
+            total_tokens: 1120,
+            prompt_tokens_details: { cached_tokens: 800 },
+          },
+        })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join("");
+
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(sse);
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as { port: number };
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        close: () => server.close(),
+      });
+    });
+  });
+}
+
+describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", () => {
+  it("exposes strictly OSS subcommands with ZERO server/webhook commands", () => {
+    assert.equal((CLI_SUBCOMMANDS as readonly string[]).includes("serve"), false);
+    assert.equal(resolveCliSubcommand(["review", "--uncommitted"]).subcommand, "review");
+    assert.equal(resolveCliSubcommand(["--repo", "."]).subcommand, "review");
+    assert.equal(resolveCliSubcommand(["security", "threat-model"]).subcommand, "security");
+    assert.doesNotMatch(formatUnifiedHelp(), /webhook server|GITHUB_APP_ID/i);
+    assert.throws(() => parsePositiveIntFlag("--pr", "0", { min: 1 }));
+    assert.throws(() => parsePositiveIntFlag("--pr", "abc", { min: 1 }));
+    assert.equal(parsePositiveIntFlag("--pr", "42", { min: 1 }), 42);
+  });
+
+  it("persists login config with chmod 600 and reads it back", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-cfg-"));
+    const cfgPath = path.join(tmpDir, "config.json");
+    try {
+      let stdout = "";
+      const code = await runCli(
+        ["login", "--api-key", "sk-test-secret-123456", "--base-url", "https://api.aesoteric.ai/v1", "--config", cfgPath],
+        { io: { stdout: (s) => (stdout += s), stderr: () => {} } },
+      );
+      assert.equal(code, EXIT_OK);
+      assert.match(stdout, /mode 0600/);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+      }
+      const loaded = loadCliConfig(cfgPath);
+      assert.equal(loaded.apiKey, "sk-test-secret-123456");
+
+      saveCliConfig({ model: "custom-model" }, cfgPath);
+      assert.equal(loadCliConfig(cfgPath).model, "custom-model");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses `aesoteric review --pr 123 --fix` on host without --sandbox (write-actor gate)", async () => {
+    let stderr = "";
+    const code = await runCli(["review", "--pr", "123", "--fix"], {
+      io: { stdout: () => {}, stderr: (s) => (stderr += s) },
+    });
+    assert.equal(code, EXIT_ERROR);
+    assert.match(stderr, /Write\/exec action denied on remote untrusted target 'pr'/);
+  });
+
+  it("supports --prompt-only and ultrareview --dry-run-bundle without calling any LLM", async () => {
+    const repo = createTempRepo();
+    try {
+      let promptOut = "";
+      const code = await runCli(
+        ["review", "--repo", repo.repoPath, "--base", repo.baseSha, "--head", repo.headSha, "--prompt-only"],
+        { io: { stdout: (s) => (promptOut += s), stderr: () => {} } },
+      );
+      assert.equal(code, EXIT_OK);
+      assert.match(promptOut, /=== SYSTEM PROMPT ===/);
+      assert.match(promptOut, /=== SHARED USER SNAPSHOT ===/);
+      assert.match(promptOut, /src\/calc\.ts/);
+
+      fs.writeFileSync(path.join(repo.repoPath, ".env"), "KEY=val\n", "utf8");
+      git(repo.repoPath, ["add", ".env"]);
+      let ultraOut = "";
+      let ultraErr = "";
+      const uCode = await runCli(
+        ["ultrareview", "--repo", repo.repoPath, "--dry-run-bundle"],
+        { io: { stdout: (s) => (ultraOut += s), stderr: (s) => (ultraErr += s) } },
+      );
+      assert.equal(uCode, EXIT_OK);
+      assert.match(ultraErr, /Left on this machine:/);
+      const parsed = JSON.parse(ultraOut) as { strippedPaths: Array<{ path: string }> };
+      assert.ok(parsed.strippedPaths.some((p) => p.path === ".env"));
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("runs E2E review in --agent NDJSON (clean stderr!), --sarif, --fail-on (exit 2), and eval-harness --out-json/--out-md", async () => {
+    const repo = createTempRepo();
+    const server = await startMockReviewServer();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-cli-out-"));
+    const bodyFile = path.join(outDir, "body.md");
+    const outJson = path.join(outDir, "pr-1488.json");
+    const outMd = path.join(outDir, "pr-1488.md");
+    const outSarif = path.join(outDir, "pr-1488.sarif.json");
+    fs.writeFileSync(bodyFile, "Fixes math helper", "utf8");
+
+    const origKey = process.env.AESOTERIC_API_KEY;
+    process.env.AESOTERIC_API_KEY = "mock-key";
+    try {
+      // 1. Eval-harness invocation style (implicit `review` subcommand + --out-json + --out-md + --fail-on high)
+      let mdStdout = "";
+      const rc = await runCli(
+        [
+          "--repo",
+          repo.repoPath,
+          "--base",
+          repo.baseSha,
+          "--head",
+          repo.headSha,
+          "--pr",
+          "1488",
+          "--title",
+          "Fix calc",
+          "--body-file",
+          bodyFile,
+          "--base-url",
+          server.baseUrl,
+          "--out-json",
+          outJson,
+          "--out-md",
+          outMd,
+          "--out-sarif",
+          outSarif,
+          "--fail-on",
+          "high",
+          "--ephemeral",
+        ],
+        { io: { stdout: (s) => (mdStdout += s), stderr: () => {} } },
+      );
+      assert.equal(rc, EXIT_FAIL_ON, "Expected exit code 2 when high finding breaches --fail-on high");
+      assert.equal(fs.existsSync(outJson), true);
+      assert.equal(fs.existsSync(outMd), true);
+      assert.equal(fs.existsSync(outSarif), true);
+
+      const jsonReport = JSON.parse(fs.readFileSync(outJson, "utf8")) as {
+        prNumber: number;
+        findings: Array<{ path: string; start_line: number; severity: string }>;
+        report: { findings: Array<{ file: string; startLine: number; severity: string; origin: string }> };
+        telemetry: { totalDurationMs: number };
+      };
+      assert.equal(jsonReport.prNumber, 1488);
+      assert.equal(jsonReport.findings[0].path, "src/calc.ts");
+      assert.equal(jsonReport.report.findings[0].file, "src/calc.ts");
+      assert.equal(jsonReport.report.findings[0].severity, "high");
+      assert.equal(jsonReport.report.findings[0].origin, "introduced");
+      assert.ok(jsonReport.telemetry.totalDurationMs >= 0);
+
+      const sarif = JSON.parse(fs.readFileSync(outSarif, "utf8")) as {
+        version: string;
+        runs: Array<{ results: Array<{ level: string; rank: number }> }>;
+      };
+      assert.equal(sarif.version, "2.1.0");
+      assert.equal(sarif.runs[0].results[0].level, "error");
+      assert.equal(sarif.runs[0].results[0].rank, 80.0);
+
+      // 2. Compiled binary `--agent` NDJSON subprocess test verifying ZERO sqlite ExperimentalWarning on stderr!
+      const binPath = path.resolve(import.meta.dirname, "..", "dist", "bin.js");
+      const { stdout: procOut, stderr: procErr } = await execFileAsync(
+        process.execPath,
+        [
+          binPath,
+          "review",
+          "--repo",
+          repo.repoPath,
+          "--base",
+          repo.baseSha,
+          "--head",
+          repo.headSha,
+          "--base-url",
+          server.baseUrl,
+          "--agent",
+          "--ephemeral",
+        ],
+        {
+          encoding: "utf8",
+          env: { ...process.env, AESOTERIC_API_KEY: "mock-key" },
+          timeout: 15_000,
+        },
+      );
+      assert.equal(procErr, "", `Expected clean empty stderr in --agent mode, got: ${procErr}`);
+      const events = procOut
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string });
+      assert.equal(events[0].type, "start");
+      assert.ok(events.some((e) => e.type === "finding"));
+      assert.equal(events[events.length - 1].type, "result");
+    } finally {
+      if (origKey === undefined) delete process.env.AESOTERIC_API_KEY;
+      else process.env.AESOTERIC_API_KEY = origKey;
+      server.close();
+      repo.cleanup();
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses `aesoteric fix --session` on host for remote PR provenance and unknown-provenance sessions", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-fix-prov-"));
+    const dbPath = path.join(tmpDir, "state.sqlite");
+    const store = new LocalSqliteStore({ dbPath });
+    try {
+      const sampleFinding = {
+        id: "aeso-1",
+        file: "src/calc.ts",
+        startLine: 1,
+        endLine: 1,
+        severity: "high" as const,
+        origin: "introduced" as const,
+        category: "correctness" as const,
+        confidence: 95,
+        title: "Bug",
+        body: "Bug body",
+      };
+      await store.putFindings(LOCAL_TENANT_SCOPE, "sess-pr", [sampleFinding], 300);
+      await store.putRecord(
+        LOCAL_TENANT_SCOPE,
+        "session_meta",
+        "sess-pr",
+        { targetKind: "pr", isRemoteUntrusted: true, prNumber: 42 },
+        300,
+      );
+      await store.putFindings(LOCAL_TENANT_SCOPE, "sess-unknown", [sampleFinding], 300);
+      await store.close();
+
+      let stderrPr = "";
+      const codePr = await runCli(["fix", "--session", "sess-pr", "--state-db", dbPath], {
+        io: { stdout: () => {}, stderr: (s) => (stderrPr += s) },
+      });
+      assert.equal(codePr, EXIT_ERROR);
+      assert.match(stderrPr, /remote untrusted target 'pr'/i);
+
+      let stderrUnk = "";
+      const codeUnk = await runCli(["fix", "--session", "sess-unknown", "--state-db", dbPath], {
+        io: { stdout: () => {}, stderr: (s) => (stderrUnk += s) },
+      });
+      assert.equal(codeUnk, EXIT_ERROR);
+      assert.match(stderrUnk, /remote untrusted target 'pr'/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

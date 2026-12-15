@@ -1,0 +1,33 @@
+{
+  "name": "@aesoteric/action",
+  "version": "0.1.0",
+  "description": "Open-source GitHub Action wrapper for Aesoteric multi-agent code review and GitHub automation (review, agent, @aesoteric tag modes) built on @aesoteric/core",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aesoteric-labs/aesoteric-action.git"
+  },
+  "files": [
+    "action.yml",
+    "dist",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "aesoteric-action": "./dist/bin.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/bundle.mjs",
+    "bundle": "node scripts/bundle.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@aesoteric/core": "0.1.0"
+  }
+}

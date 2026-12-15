@@ -1,0 +1,14 @@
+---
+description: Run independent multi-agent Aesoteric code & security reviews via `aesoteric review --agent`
+globs:
+alwaysApply: false
+---
+
+# Aesoteric Review (Cursor Rule / Skill)
+
+When asked to run an Aesoteric review or pre-push audit:
+
+1. Execute `aesoteric review --uncommitted --agent` (or `aesoteric review --base main --agent` for branch diffs) in the terminal.
+2. Parse the NDJSON `finding` and `result` events from `stdout`.
+3. Report findings ordered by `severity` (`critical` > `high` > `medium` > `low` > `info`) with `file:startLine-endLine`, `origin` (`introduced` | `pre_existing`), `confidence`, and `suggestedPatch`.
+4. Only apply fixes on local targets (`--uncommitted`, `--base`, `--commit`); never run host-side `--fix` on untrusted remote `--pr` targets without `--sandbox`.

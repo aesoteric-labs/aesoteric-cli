@@ -1,0 +1,74 @@
+{
+  "name": "@aesoteric/core",
+  "version": "0.1.0",
+  "description": "Core multi-agent code review, automation, and Daybreak security engine powered by @earendil-works/pi-durable",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aesoteric-labs/aesoteric-cli.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core/runtime": {
+      "types": "./dist/core/runtime/index.d.ts",
+      "import": "./dist/core/runtime/index.js"
+    },
+    "./core/state": {
+      "types": "./dist/core/state/index.d.ts",
+      "import": "./dist/core/state/index.js"
+    },
+    "./core/context": {
+      "types": "./dist/core/context/index.d.ts",
+      "import": "./dist/core/context/index.js"
+    },
+    "./core/tools": {
+      "types": "./dist/core/tools/index.d.ts",
+      "import": "./dist/core/tools/index.js"
+    },
+    "./core/sandbox": {
+      "types": "./dist/core/sandbox/index.d.ts",
+      "import": "./dist/core/sandbox/index.js"
+    },
+    "./core/schema": {
+      "types": "./dist/core/schema/index.d.ts",
+      "import": "./dist/core/schema/index.js"
+    },
+    "./workflows/review": {
+      "types": "./dist/workflows/review/index.d.ts",
+      "import": "./dist/workflows/review/index.js"
+    },
+    "./workflows/agent": {
+      "types": "./dist/workflows/agent/index.d.ts",
+      "import": "./dist/workflows/agent/index.js"
+    },
+    "./workflows/security": {
+      "types": "./dist/workflows/security/index.d.ts",
+      "import": "./dist/workflows/security/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0"
+  }
+}
