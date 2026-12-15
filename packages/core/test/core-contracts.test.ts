@@ -791,6 +791,17 @@ describe("Core Contracts — Core Write-Actor Gate & Symlink-Confined Write Tool
       const port = (server.address() as { port: number }).port;
 
       try {
+        // Also modify a tracked lockfile in working tree to verify uncommitted mode filters lockfiles & populates numstat
+        fs.writeFileSync(path.join(repo.repoPath, "package-lock.json"), '{"lockfileVersion":3}\n', "utf8");
+        git(repo.repoPath, ["add", "package-lock.json"]);
+        git(repo.repoPath, ["commit", "-m", "add lockfile"]);
+        fs.writeFileSync(path.join(repo.repoPath, "package-lock.json"), '{"lockfileVersion":3,"changed":true}\n', "utf8");
+        fs.writeFileSync(
+          path.join(repo.repoPath, "src", "app.ts"),
+          "export function add(a: number, b: number) { return a + b; // $& $1 $$ }\n",
+          "utf8",
+        );
+
         const uncommittedSource = new GitDiffContextSource({
           repoPath: repo.repoPath,
           target: { mode: "uncommitted" },
@@ -804,6 +815,10 @@ describe("Core Contracts — Core Write-Actor Gate & Symlink-Confined Write Tool
           enableMultiRollout: false,
         });
         assert.ok(revOut.snapshot.prSnapshot?.changedFiles.includes("src/app.ts"));
+        assert.ok(revOut.snapshot.prSnapshot?.filteredLockfiles.includes("package-lock.json"));
+        assert.equal(revOut.snapshot.prSnapshot?.unifiedDiff.includes("lockfileVersion"), false, "Lockfile diff must be filtered out of uncommitted unifiedDiff");
+        const appStat = revOut.snapshot.prSnapshot?.changedFileStats.find((s) => s.path === "src/app.ts");
+        assert.ok((appStat?.added ?? 0) > 0, "Uncommitted changedFileStats must include real added counts");
         assert.ok(revOut.report.telemetry.diffChars > 0, "Uncommitted review must not compute empty HEAD..HEAD diff");
         assert.ok(
           capturedBodies[0].messages.some((m) => m.content.includes("return a + b; // $& $1 $$")),

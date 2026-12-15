@@ -55810,17 +55810,18 @@ var execFileAsync4 = promisify3(execFile3), GitDiffContextSource = class {
   async load() {
     let repoPath = fs9.realpathSync(this.opts.repoPath), { target } = this.opts;
     if (target.mode === "uncommitted") {
-      let headSha2 = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"])).trim(), [diffStat, rawDiff, nameOnly] = await Promise.all([
+      let headSha2 = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"])).trim(), [numstatZ, diffStat, rawDiff, nameOnly] = await Promise.all([
+        runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD"]),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"]),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "-U3", "HEAD"], {
           maxBuffer: 32 * 1024 * 1024
         }),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "HEAD"])
-      ]), changedFiles = nameOnly.split(`
-`).map((l) => normalizeRepoPath(l)).filter(Boolean), [instructions, threatModel] = await Promise.all([
+      ]), parsedStats = parseNumstatZ(numstatZ), changedFiles = parsedStats.length > 0 ? parsedStats.map((s) => s.path) : nameOnly.split(`
+`).map((l) => normalizeRepoPath(l)).filter(Boolean), orderedFileStats = [...parsedStats].sort((a, b) => a.filtered !== b.filtered ? a.filtered ? 1 : -1 : a.riskTier - b.riskTier), [instructions, threatModel] = await Promise.all([
         loadBaseInstructions(repoPath, headSha2, changedFiles),
         loadBaseThreatModel(repoPath, headSha2, this.opts.threatModelPath)
-      ]), staticAnalysis2 = this.opts.staticCheck ? await runStaticAnalysis({ repoPath, changedFiles }) : void 0, filteredLockfiles = changedFiles.filter((f) => isFilteredGeneratedOrLockfile(f)), prSnapshot2 = {
+      ]), staticAnalysis2 = this.opts.staticCheck ? await runStaticAnalysis({ repoPath, changedFiles }) : void 0, { unifiedDiff, diffTruncated } = filterAndRiskOrderDiff(rawDiff), filteredLockfiles = orderedFileStats.filter((s) => s.filtered).map((s) => s.path), nonLockfileChangedLines = orderedFileStats.filter((s) => !s.filtered).reduce((acc, s) => acc + s.added + s.deleted, 0), prSnapshot2 = {
         baseSha: headSha2,
         headSha: "WORKTREE",
         resolvedHeadSha: headSha2,
@@ -55831,20 +55832,12 @@ var execFileAsync4 = promisify3(execFile3), GitDiffContextSource = class {
         prBody: this.opts.body ?? "",
         promptNonce: crypto7.randomBytes(16).toString("hex"),
         changedFiles,
-        changedFileStats: changedFiles.map((p) => ({
-          path: p,
-          added: 0,
-          deleted: 0,
-          binary: !1,
-          filtered: isFilteredGeneratedOrLockfile(p),
-          riskTier: 2
-        })),
+        changedFileStats: orderedFileStats,
         filteredLockfiles,
-        nonLockfileChangedLines: rawDiff.split(`
-`).filter((l) => l.startsWith("+") && !l.startsWith("+++") || l.startsWith("-") && !l.startsWith("---")).length,
+        nonLockfileChangedLines,
         diffStat: diffStat.trim(),
-        unifiedDiff: rawDiff,
-        diffTruncated: !1,
+        unifiedDiff,
+        diffTruncated,
         instructions,
         threatModel,
         staticAnalysis: staticAnalysis2,
@@ -58983,9 +58976,15 @@ function isCrossRepoForkPr(payload, repository) {
 }
 function detectActionMode(ctx, inputs) {
   let { eventName, eventPayload, repository } = ctx, pr = eventPayload.pull_request, issue = eventPayload.issue, isPullRequest = !!(pr || issue?.pull_request), issueNumber = pr?.number ?? issue?.number, isForkPr = isCrossRepoForkPr(eventPayload, repository), commentText = eventPayload.comment?.body ?? eventPayload.review?.body ?? (eventName === "issues" ? `${eventPayload.issue?.title ?? ""}
-${eventPayload.issue?.body ?? ""}` : void 0);
+${eventPayload.issue?.body ?? ""}` : void 0), isInteractiveEvent = eventName === "issue_comment" || eventName === "pull_request_review_comment" || eventName === "pull_request_review" || eventName === "issues";
   if (inputs.mode !== "auto")
-    return {
+    return inputs.mode === "tag" && isInteractiveEvent && eventPayload.action?.toLowerCase() === "deleted" ? {
+      mode: "skip",
+      reason: `Ignoring deleted ${eventName} event`,
+      ...issueNumber !== void 0 ? { issueNumber } : {},
+      isPullRequest,
+      isForkPr
+    } : {
       mode: inputs.mode,
       reason: `Explicit mode='${inputs.mode}' requested`,
       ...commentText ? { triggerText: commentText } : {},
@@ -58993,7 +58992,7 @@ ${eventPayload.issue?.body ?? ""}` : void 0);
       isPullRequest,
       isForkPr
     };
-  if (eventName === "issue_comment" || eventName === "pull_request_review_comment" || eventName === "pull_request_review" || eventName === "issues") {
+  if (isInteractiveEvent) {
     if (eventPayload.action?.toLowerCase() === "deleted")
       return {
         mode: "skip",

@@ -751,6 +751,21 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
     );
     assert.equal(deletedRes.mode, "skip");
 
+    const explicitDeletedTagRes = detectActionMode(
+      {
+        eventName: "issue_comment",
+        eventPayload: { action: "deleted", issue: { number: 1 }, comment: { body: "@aesoteric hi" } },
+        repository: "aesoteric-labs/demo",
+        actor: "alice",
+        actorIsBot: false,
+        serverUrl: "https://github.com",
+        apiUrl: "https://api.github.com",
+        repoPath: process.cwd(),
+      },
+      baseInputs({ mode: "tag" }),
+    );
+    assert.equal(explicitDeletedTagRes.mode, "skip");
+
     const evFile = path.join(os.tmpdir(), `aeso-ev-bot-${Date.now()}.json`);
     fs.writeFileSync(
       evFile,

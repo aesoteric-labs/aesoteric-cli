@@ -1,6 +1,6 @@
 # Architecture — `aesoteric-cli` (Open Source)
 
-This repository contains the open-source engine (`@aesoteric/core`), local developer CLI (`@aesoteric/cli`), and coding-agent skills (`@aesoteric/integrations`).
+This repository contains the open-source engine (`@aesoteric/core`), local developer CLI (`@aesoteric/cli`), GitHub Action (`@aesoteric/action`), and coding-agent skills (`@aesoteric/integrations`).
 
 ## Workspace Layout
 

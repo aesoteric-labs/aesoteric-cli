@@ -76,7 +76,22 @@ export function detectActionMode(
     eventPayload.review?.body ??
     (eventName === "issues" ? `${eventPayload.issue?.title ?? ""}\n${eventPayload.issue?.body ?? ""}` : undefined);
 
+  const isInteractiveEvent =
+    eventName === "issue_comment" ||
+    eventName === "pull_request_review_comment" ||
+    eventName === "pull_request_review" ||
+    eventName === "issues";
+
   if (inputs.mode !== "auto") {
+    if (inputs.mode === "tag" && isInteractiveEvent && eventPayload.action?.toLowerCase() === "deleted") {
+      return {
+        mode: "skip",
+        reason: `Ignoring deleted ${eventName} event`,
+        ...(issueNumber !== undefined ? { issueNumber } : {}),
+        isPullRequest,
+        isForkPr,
+      };
+    }
     return {
       mode: inputs.mode,
       reason: `Explicit mode='${inputs.mode}' requested`,
@@ -88,12 +103,7 @@ export function detectActionMode(
   }
 
   // Interactive mention / label events -> tag mode
-  if (
-    eventName === "issue_comment" ||
-    eventName === "pull_request_review_comment" ||
-    eventName === "pull_request_review" ||
-    eventName === "issues"
-  ) {
+  if (isInteractiveEvent) {
     if (eventPayload.action?.toLowerCase() === "deleted") {
       return {
         mode: "skip",

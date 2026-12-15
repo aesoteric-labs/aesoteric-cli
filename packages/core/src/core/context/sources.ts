@@ -18,10 +18,11 @@ import {
 import {
   assertSafeGitRef,
   buildPrSnapshot,
-  isFilteredGeneratedOrLockfile,
+  filterAndRiskOrderDiff,
   loadBaseInstructions,
   loadBaseThreatModel,
   normalizeRepoPath,
+  parseNumstatZ,
   runReadOnlyGit,
   type PrSnapshot,
 } from "./snapshot.js";
@@ -90,17 +91,26 @@ export class GitDiffContextSource implements ContextSource {
 
     if (target.mode === "uncommitted") {
       const headSha = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"])).trim();
-      const [diffStat, rawDiff, nameOnly] = await Promise.all([
+      const [numstatZ, diffStat, rawDiff, nameOnly] = await Promise.all([
+        runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD"]),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"]),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "-U3", "HEAD"], {
           maxBuffer: 32 * 1024 * 1024,
         }),
         runReadOnlyGit(repoPath, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "HEAD"]),
       ]);
-      const changedFiles = nameOnly
-        .split("\n")
-        .map((l) => normalizeRepoPath(l))
-        .filter(Boolean);
+      const parsedStats = parseNumstatZ(numstatZ);
+      const changedFiles =
+        parsedStats.length > 0
+          ? parsedStats.map((s) => s.path)
+          : nameOnly
+              .split("\n")
+              .map((l) => normalizeRepoPath(l))
+              .filter(Boolean);
+      const orderedFileStats = [...parsedStats].sort((a, b) => {
+        if (a.filtered !== b.filtered) return a.filtered ? 1 : -1;
+        return a.riskTier - b.riskTier;
+      });
       const [instructions, threatModel] = await Promise.all([
         loadBaseInstructions(repoPath, headSha, changedFiles),
         loadBaseThreatModel(repoPath, headSha, this.opts.threatModelPath),
@@ -109,7 +119,12 @@ export class GitDiffContextSource implements ContextSource {
         ? await runStaticAnalysis({ repoPath, changedFiles })
         : undefined;
 
-      const filteredLockfiles = changedFiles.filter((f) => isFilteredGeneratedOrLockfile(f));
+      const { unifiedDiff, diffTruncated } = filterAndRiskOrderDiff(rawDiff);
+      const filteredLockfiles = orderedFileStats.filter((s) => s.filtered).map((s) => s.path);
+      const nonLockfileChangedLines = orderedFileStats
+        .filter((s) => !s.filtered)
+        .reduce((acc, s) => acc + s.added + s.deleted, 0);
+
       const prSnapshot: PrSnapshot = {
         baseSha: headSha,
         headSha: "WORKTREE",
@@ -121,22 +136,12 @@ export class GitDiffContextSource implements ContextSource {
         prBody: this.opts.body ?? "",
         promptNonce: crypto.randomBytes(16).toString("hex"),
         changedFiles,
-        changedFileStats: changedFiles.map((p) => ({
-          path: p,
-          added: 0,
-          deleted: 0,
-          binary: false,
-          filtered: isFilteredGeneratedOrLockfile(p),
-          riskTier: 2,
-        })),
+        changedFileStats: orderedFileStats,
         filteredLockfiles,
-        nonLockfileChangedLines: rawDiff
-          .split("\n")
-          .filter((l) => (l.startsWith("+") && !l.startsWith("+++")) || (l.startsWith("-") && !l.startsWith("---")))
-          .length,
+        nonLockfileChangedLines,
         diffStat: diffStat.trim(),
-        unifiedDiff: rawDiff,
-        diffTruncated: false,
+        unifiedDiff,
+        diffTruncated,
         instructions,
         threatModel,
         staticAnalysis,

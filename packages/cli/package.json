@@ -4,6 +4,9 @@
   "description": "Local developer CLI for Aesoteric multi-agent code review, Ultrareview, agent automation, and Daybreak security",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/aesoteric-labs/aesoteric-cli.git",
@@ -23,6 +26,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "test": "node --import tsx --test test/*.test.ts"
   },

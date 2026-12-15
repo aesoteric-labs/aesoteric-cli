@@ -505,7 +505,7 @@ export async function loadBaseThreatModel(
   };
 }
 
-function parseNumstatZ(raw: string): ChangedFileStat[] {
+export function parseNumstatZ(raw: string): ChangedFileStat[] {
   const parts = raw.split("\0");
   const stats: ChangedFileStat[] = [];
   let i = 0;
@@ -585,7 +585,7 @@ function extractDiffSectionPath(sectionText: string): string {
   return "";
 }
 
-function filterAndRiskOrderDiff(rawDiff: string): {
+export function filterAndRiskOrderDiff(rawDiff: string): {
   unifiedDiff: string;
   diffTruncated: boolean;
   filteredFilesInDiff: string[];

@@ -4,6 +4,9 @@
   "description": "Open-source GitHub Action wrapper for Aesoteric multi-agent code review and GitHub automation (review, agent, @aesoteric tag modes) built on @aesoteric/core",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/aesoteric-labs/aesoteric-action.git"
@@ -24,6 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/bundle.mjs",
     "bundle": "node scripts/bundle.mjs",
+    "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "test": "node --import tsx --test test/*.test.ts"
   },

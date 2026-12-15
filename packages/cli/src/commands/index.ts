@@ -538,11 +538,14 @@ async function runReviewCommand(
       verbose: values.verbose ?? false,
     });
 
+    const resolvedHeadSha =
+      reviewOut.snapshot.headSha === "WORKTREE" ? undefined : reviewOut.snapshot.headSha;
+
     let sandboxValidationReport: SandboxValidationReport | undefined;
     if (values["validate-sandbox"] && reviewOut.rawResult.findings.length > 0 && !abortSignal?.aborted) {
       sandboxValidationReport = await validateFindingsInSandbox({
         repoPath,
-        headSha: values.head,
+        headSha: resolvedHeadSha,
         findings: reviewOut.rawResult.findings,
         sandboxImage: values["sandbox-image"],
         apiKey: effective.apiKey,
@@ -559,7 +562,7 @@ async function runReviewCommand(
     if (values.remediate && reviewOut.rawResult.findings.length > 0 && !abortSignal?.aborted) {
       remediationReport = await remediateFindings({
         repoPath,
-        headSha: values.head,
+        headSha: resolvedHeadSha,
         findings: reviewOut.rawResult.findings,
         validationReport: sandboxValidationReport,
         sandboxImage: values["sandbox-image"],
