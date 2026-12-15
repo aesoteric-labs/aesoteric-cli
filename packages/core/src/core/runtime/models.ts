@@ -27,7 +27,12 @@ import {
   type Report,
   type UsageState,
 } from "@earendil-works/pi-durable";
-import type { ReasoningEffort, TokenUsageSummary, TurnUsageSummary } from "../schema/types.js";
+import type {
+  ReasoningEffort,
+  ResolvedReviewLevel,
+  TokenUsageSummary,
+  TurnUsageSummary,
+} from "../schema/types.js";
 import { installSqliteWarningFilter } from "../state/sqlite-warning-filter.js";
 import type { CacheFriendlyPromptLayout, InferenceProtocol } from "./types.js";
 
@@ -51,12 +56,27 @@ export const DEFAULT_EFFORT: ReasoningEffort = "high";
 export const DEFAULT_FINDER_EFFORT: ReasoningEffort = DEFAULT_EFFORT;
 export const DEFAULT_VERIFIER_EFFORT: ReasoningEffort = DEFAULT_EFFORT;
 
-export const DEFAULT_MAX_TURNS_FINDER = 500;
-export const DEFAULT_MAX_TURNS_VERIFIER = 500;
+export const DEFAULT_MAX_TURNS_FINDER = 14;
+export const DEFAULT_MAX_TURNS_FINDER_BY_LEVEL: Readonly<Record<ResolvedReviewLevel, number>> = {
+  quick: 8,
+  standard: 14,
+  deep: 20,
+};
+export const DEFAULT_MAX_TURNS_VERIFIER = 10;
 export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 6;
 export const DEFAULT_MIN_CONFIDENCE = 80;
 export const DEFAULT_FINDER_CONCURRENCY = 3;
 export const DEFAULT_VERIFIER_CONCURRENCY = 3;
+
+export function resolveFinderMaxTurns(
+  level: ResolvedReviewLevel,
+  explicitMaxTurns?: number,
+): number {
+  if (explicitMaxTurns !== undefined) {
+    return Math.max(1, Math.floor(explicitMaxTurns));
+  }
+  return DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level] ?? DEFAULT_MAX_TURNS_FINDER;
+}
 
 export function mapEffortToThinkingLevel(effort: ReasoningEffort): ModelThinkingLevel {
   if (effort === "none") return "off";

@@ -571,6 +571,14 @@ export interface ReviewExtensionBundle {
  * - Byte-identical trusted `system` prompt section + byte-identical tool schemas across all conversations
  *   so Aesoteric's KV prefix cache hits at ~95%+ across Triage, Finders, Verifiers, and Tie-Breakers.
  */
+export interface ReviewTurnProgressInfo {
+  conversationId: ConversationId;
+  role: "triage" | "finder" | "verifier";
+  turn: number;
+  toolName: string;
+  softWrapUpTriggered: boolean;
+}
+
 export function createReviewExtension(params: {
   repoPath: string;
   baseSha: string;
@@ -578,6 +586,7 @@ export function createReviewExtension(params: {
   sharedSystemPrompt: string;
   githubContext?: GitHubContextProvider;
   softWrapUpAfterTurns?: number;
+  onTurnProgress?: (info: ReviewTurnProgressInfo) => void;
 }): ReviewExtensionBundle {
   const repoRealPath = fs.realpathSync(params.repoPath);
   const defaultBase = assertSafeGitRef(params.baseSha, "baseSha");
@@ -1335,18 +1344,53 @@ export function createReviewExtension(params: {
 
   const finderSoftWrapUpHook = hook(ToolTask, {
     afterTool: async (call, result, api, context) => {
-      if (softWrapUpAfterTurns <= 0) return undefined;
-      if (!finderConversations.has(api.conversationId)) return undefined;
-      if (call.name === "submit_findings" || result.control?.terminate) return undefined;
+      const isFinder = finderConversations.has(api.conversationId);
+      const isTriage = triageConversations.has(api.conversationId);
+      const isVerifier =
+        candidateVerifierFallbacks.has(api.conversationId) ||
+        verifierCandidateCounts.has(api.conversationId);
+      const role: ReviewTurnProgressInfo["role"] | undefined = isFinder
+        ? "finder"
+        : isTriage
+          ? "triage"
+          : isVerifier
+            ? "verifier"
+            : undefined;
+
+      const needsWrapUpCheck =
+        softWrapUpAfterTurns > 0 &&
+        isFinder &&
+        call.name !== "submit_findings" &&
+        !result.control?.terminate;
+      const needsProgressCallback = Boolean(params.onTurnProgress && role);
+
+      if (!needsWrapUpCheck && !needsProgressCallback) return undefined;
 
       const live = await api.snapshot(LiveDoc, api.conversationId, context);
       const completedTurns = live?.run?.turns ?? 0;
-      if (completedTurns < softWrapUpAfterTurns) return undefined;
 
       // Append once per turn on the final tool call of the round (in call order) so parallel batches
       // do not spam duplicate pacing notes and earlier KV-cached turns stay untouched.
       const lastSlot = live?.tools?.[live.tools.length - 1];
       if (lastSlot && lastSlot.callId !== call.id) return undefined;
+
+      const softWrapUpTriggered = needsWrapUpCheck && completedTurns >= softWrapUpAfterTurns;
+
+      if (needsProgressCallback && role) {
+        try {
+          params.onTurnProgress?.({
+            conversationId: api.conversationId,
+            role,
+            turn: completedTurns,
+            toolName: call.name,
+            softWrapUpTriggered,
+          });
+        } catch {
+          // Never let a progress listener break tool execution
+        }
+      }
+
+      if (!softWrapUpTriggered) return undefined;
 
       return {
         ...result,

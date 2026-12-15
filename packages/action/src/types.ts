@@ -93,7 +93,8 @@ export interface ActionInputs {
   strictZdr: boolean;
   staticCheck: boolean;
   threatModelPath?: string;
-  maxTurns: number;
+  maxTurns?: number;
+  timeoutMinutes?: number;
   sarifPath?: string;
   reportPath?: string;
 }

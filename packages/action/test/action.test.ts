@@ -10,8 +10,10 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { DEFAULT_AESOTERIC_MODEL } from "@aesoteric/core";
 import {
+  DEFAULT_ACTION_TIMEOUT_MINUTES,
   GitHubActionClient,
   buildCreatePrUrl,
+  computeSoftReviewTimeoutMs,
   containsTriggerPhrase,
   detectActionMode,
   escapeWorkflowCommandData,
@@ -155,6 +157,8 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
     assert.match(yml, /write_mode:[\s\S]*?default:\s*"false"/);
     assert.match(yml, /allow_fork_prs:[\s\S]*?default:\s*"false"/);
     assert.match(yml, /restrict_untrusted_prs:[\s\S]*?default:\s*"true"/);
+    assert.match(yml, /timeout_minutes:[\s\S]*?default:\s*"15"/);
+    assert.match(yml, /max_turns:[\s\S]*?default:\s*""/);
 
     // Ensure zero hardcoded secrets across action.yml and src/
     const srcDir = path.resolve(import.meta.dirname, "..", "src");
@@ -174,6 +178,25 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
     assert.equal(parsed.writeMode, false);
     assert.equal(parsed.allowForkPrs, false);
     assert.equal(parsed.restrictUntrustedPrs, true);
+    assert.equal(parsed.maxTurns, undefined, "maxTurns must be undefined when unset so review uses per-level caps");
+    assert.equal(parsed.timeoutMinutes, DEFAULT_ACTION_TIMEOUT_MINUTES);
+
+    const parsedExplicit = parseActionInputsFromEnv({
+      INPUT_MAX_TURNS: "16",
+      INPUT_TIMEOUT_MINUTES: "25",
+    });
+    assert.equal(parsedExplicit.maxTurns, 16);
+    assert.equal(parsedExplicit.timeoutMinutes, 25);
+
+    assert.equal(computeSoftReviewTimeoutMs(15), 810_000);
+    assert.equal(computeSoftReviewTimeoutMs(1), 60_000);
+    assert.equal(computeSoftReviewTimeoutMs(2), 60_000);
+    assert.equal(computeSoftReviewTimeoutMs(120), 7_110_000);
+
+    assert.throws(() => parseActionInputsFromEnv({ INPUT_TIMEOUT_MINUTES: "0" }), /Invalid timeout_minutes/);
+    assert.throws(() => parseActionInputsFromEnv({ INPUT_TIMEOUT_MINUTES: "121" }), /Invalid timeout_minutes/);
+    assert.throws(() => parseActionInputsFromEnv({ INPUT_TIMEOUT_MINUTES: "1.5" }), /Invalid timeout_minutes/);
+    assert.throws(() => parseActionInputsFromEnv({ INPUT_TIMEOUT_MINUTES: "abc" }), /Invalid timeout_minutes/);
   });
 
   it("auto-detects review, agent, tag, and skip modes while ignoring @aesoteric inside code blocks", () => {
@@ -1012,7 +1035,18 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
         timeout: 20_000,
       });
       assert.equal(typeof stdout, "string");
-      assert.equal(stderr, "", `Expected zero stderr warnings from standalone bundle, got: ${stderr}`);
+      assert.equal(
+        stderr.includes("ExperimentalWarning"),
+        false,
+        `Expected zero ExperimentalWarning on stderr from standalone bundle, got: ${stderr}`,
+      );
+      assert.equal(
+        stderr.includes("aesk-standalone-test-key-123456"),
+        false,
+        `Expected zero leaked secrets on stderr, got: ${stderr}`,
+      );
+      assert.match(stderr, /\[aesoteric-action\] Starting agent mode/);
+      assert.match(stderr, /\[aesoteric-action\] agent mode completed/);
       const outContent = fs.readFileSync(isolatedOut, "utf8");
       assert.match(outContent, /Standalone bundle OK/);
       assert.match(outContent, /"ok":true/);
@@ -1020,6 +1054,255 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
       mockLlm.close();
       repo.cleanup();
       fs.rmSync(isolatedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires inputs.prompt into mode:review, emits timestamped redacted live progress logs, and gracefully wraps up on soft timeout", async () => {
+    const repo = createTempRepo();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-action-v101-"));
+    const reportPath = path.join(outDir, "report.json");
+    const sarifPath = path.join(outDir, "review.sarif");
+
+    const capturedLlm: CapturedLlmRequest[] = [];
+    const loggedLines: string[] = [];
+    const postedBodies: string[] = [];
+    const openResponses = new Set<http.ServerResponse>();
+
+    let hangSecondVerifier = false;
+    const mockLlm = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as CapturedLlmRequest;
+      capturedLlm.push(parsed);
+      const brief = String(parsed.messages[2]?.content ?? "");
+
+      if (brief.includes("Stage 0 — Dynamic Triage Orchestrator")) {
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        res.end(
+          sseToolCalls([
+            {
+              id: "call_triage_101",
+              name: "submit_triage",
+              args: {
+                review_level: "quick",
+                is_high_risk: false,
+                rationale: "Single math file change",
+                specialists: [
+                  {
+                    id: "math-check",
+                    label: "Math Correctness",
+                    focus_files: ["src/calc.ts"],
+                    focus_prompt: "Check add()",
+                    is_security: false,
+                    rollouts: 1,
+                  },
+                ],
+              },
+            },
+          ]),
+        );
+        return;
+      }
+
+      if (brief.includes("Specialist Reviewer `math-check`")) {
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        res.end(
+          sseToolCalls([
+            {
+              id: "call_finder_101",
+              name: "submit_findings",
+              args: {
+                findings: [
+                  {
+                    path: "src/calc.ts",
+                    start_line: 2,
+                    end_line: 2,
+                    side: "RIGHT",
+                    severity: "important",
+                    category: "correctness",
+                    title: "add() subtracts instead of adding",
+                    explanation: "Line 2 returns a - b instead of a + b.",
+                    evidence: "src/calc.ts:2",
+                    suggested_fix: "return a + b;",
+                  },
+                  ...(hangSecondVerifier
+                    ? [
+                        {
+                          path: "src/helper.ts",
+                          start_line: 1,
+                          end_line: 1,
+                          side: "RIGHT",
+                          severity: "nit",
+                          category: "correctness",
+                          title: "Secondary candidate that triggers hung verifier",
+                          explanation: "Checks timeout synthesis.",
+                          evidence: "src/helper.ts:1",
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            },
+          ]),
+        );
+        return;
+      }
+
+      if (brief.includes("Cluster #2") && hangSecondVerifier) {
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        res.write(": keep-alive\n\n");
+        openResponses.add(res);
+        req.on("close", () => {
+          openResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+
+      res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+      res.end(
+        sseToolCalls([
+          {
+            id: "call_verify_101",
+            name: "submit_verification",
+            args: {
+              decision: "keep",
+              confidence: 96,
+              reason: "Confirmed subtraction bug on src/calc.ts:2.",
+              finding: {
+                path: "src/calc.ts",
+                start_line: 2,
+                end_line: 2,
+                side: "RIGHT",
+                severity: "important",
+                category: "correctness",
+                title: "add() subtracts instead of adding",
+                explanation: "Line 2 returns a - b instead of a + b.",
+                evidence: "src/calc.ts:2",
+                suggested_fix: "return a + b;",
+              },
+            },
+          },
+        ]),
+      );
+    });
+
+    await new Promise<void>((r) => mockLlm.listen(0, "127.0.0.1", r));
+    const port = (mockLlm.address() as { port: number }).port;
+
+    const githubFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const m = init?.method ?? "GET";
+      if (m === "GET" && u.includes("/issues/99/comments")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (m === "POST" && u.endsWith("/pulls/99/reviews")) {
+        return new Response(JSON.stringify({ id: 701 }), { status: 200 });
+      }
+      if (m === "POST" && u.endsWith("/issues/99/comments")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { body?: string };
+        if (body.body) postedBodies.push(body.body);
+        return new Response(
+          JSON.stringify({ id: 702, html_url: "https://github.com/aesoteric-labs/demo/pull/99#issuecomment-702" }),
+          { status: 201 },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const prCtx: ActionRuntimeContext = {
+      eventName: "pull_request",
+      eventPayload: {
+        pull_request: {
+          number: 99,
+          title: "Fix calc",
+          body: "Normal PR",
+          base: { ref: "main", sha: repo.baseSha, repo: { full_name: "aesoteric-labs/demo" } },
+          head: { ref: "feat", sha: repo.headSha, repo: { full_name: "aesoteric-labs/demo", fork: false } },
+        },
+      },
+      repository: "aesoteric-labs/demo",
+      actor: "alice",
+      actorIsBot: false,
+      serverUrl: "https://github.com",
+      apiUrl: "https://api.github.com",
+      repoPath: repo.repoPath,
+    };
+
+    try {
+      // Part 1: mode:review with inputs.prompt (extraInstructions) + live progress logging + secret redaction
+      const secretApiKey = "aesk-live-log-redaction-secret-42";
+      const res1 = await runAesotericAction({
+        ctx: prCtx,
+        inputs: baseInputs({
+          apiKey: secretApiKey,
+          mode: "review",
+          prompt: "Always double-check arithmetic operators in src/calc.ts.",
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          level: "auto",
+          maxTurns: 12,
+          timeoutMinutes: 15,
+        }),
+        githubFetch,
+        onLog: (line) => loggedLines.push(line),
+      });
+
+      assert.equal(res1.mode, "review");
+      assert.equal(res1.verdict, "request_changes");
+      assert.equal(res1.findings.length, 1);
+      assert.equal(capturedLlm.length, 3, "Expected Triage, Finder, and Verifier calls");
+      for (const req of capturedLlm) {
+        const sys = String(req.messages[0]?.content ?? "");
+        const brief = String(req.messages[2]?.content ?? "");
+        assert.match(sys, /<operator_instructions source="operator">/);
+        assert.match(sys, /Always double-check arithmetic operators in src\/calc\.ts\./);
+        assert.match(brief, /Operator Instructions Active/);
+      }
+      assert.ok(loggedLines.length >= 6, `Expected live progress lines, got ${loggedLines.length}`);
+      assert.ok(loggedLines.every((l) => /^\[\d{4}-\d{2}-\d{2}T.*Z\] \[aesoteric-action\] /.test(l)));
+      assert.ok(loggedLines.some((l) => l.includes("Stage 0 Triage started")));
+      assert.ok(loggedLines.some((l) => l.includes("Stage 1 Finder (math-check) started")));
+      assert.ok(loggedLines.some((l) => l.includes("maxTurns=12")));
+      assert.ok(loggedLines.some((l) => l.includes("extraInstructions=true")));
+      assert.ok(loggedLines.every((l) => !l.includes(secretApiKey)));
+
+      // Part 2: Graceful soft-timeout synthesizes partial finding, writes report.json + review.sarif, and posts sticky comment
+      hangSecondVerifier = true;
+      postedBodies.length = 0;
+      const timeoutLogs: string[] = [];
+      const res2 = await runAesotericAction({
+        ctx: prCtx,
+        inputs: baseInputs({
+          mode: "review",
+          prompt: "Check src/calc.ts",
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          level: "auto",
+          maxTurns: undefined,
+          timeoutMinutes: 15,
+          reportPath,
+          sarifPath,
+        }),
+        githubFetch,
+        onLog: (line) => timeoutLogs.push(line),
+        reviewTimeoutMs: 900,
+      });
+
+      assert.equal(res2.mode, "review");
+      assert.equal(res2.verdict, "request_changes");
+      assert.equal(res2.findings.length, 1, "Verified Cluster #1 finding must survive graceful soft-timeout");
+      assert.match(res2.summary, /Partial Review \(graceful timeout/);
+      assert.equal(fs.existsSync(reportPath), true, "report.json must be written after graceful soft-timeout");
+      assert.equal(fs.existsSync(sarifPath), true, "review.sarif must be written after graceful soft-timeout");
+      assert.equal(postedBodies.length, 1, "Sticky PR comment must still be posted after graceful soft-timeout");
+      assert.match(postedBodies[0], /Partial Review \(graceful timeout/);
+      assert.ok(timeoutLogs.some((l) => l.includes("graceful soft-timeout")));
+    } finally {
+      for (const r of openResponses) {
+        if (!r.writableEnded) r.end();
+      }
+      mockLlm.close();
+      repo.cleanup();
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 });

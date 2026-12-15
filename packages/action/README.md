@@ -2,7 +2,7 @@
 
 Thin open-source GitHub Action (`runs.using: "node24"`) built directly on `@aesoteric/core` and bundled as a self-contained `dist/bin.js` artifact (no runtime `node_modules` required) for:
 
-- **PR Code Review (`mode: review` / `auto` on `pull_request`)**: Multi-agent read-only review powered by `DeepSeek-V4.1-Flash-1214-aeso` with parallel tool calling, sticky summary updates, diff-anchored inline comments + `suggestion` blocks, SARIF 2.1.0 export, and `fail_on` severity gating.
+- **PR Code Review (`mode: review` / `auto` on `pull_request`)**: Multi-agent read-only review powered by `DeepSeek-V4.1-Flash-1214-aeso` with parallel tool calling, optional trusted `prompt` extra review instructions, live secret-redacted stderr progress logging, graceful `timeout_minutes` partial wrap-up, sticky summary updates, diff-anchored inline comments + `suggestion` blocks, SARIF 2.1.0 export, and `fail_on` severity gating.
 - **Headless Automation (`mode: agent`)**: General read-only (or verified-human write-authorized) automation with optional `json_schema` structured output validation.
 - **Interactive Mentions (`mode: tag` / `auto` on `issue_comment` with `@aesoteric`)**: Sticky progress comment, hardened nonce-framed untrusted comment/PR inputs, collaborator write-access gate, and 1-click Create PR links.
 
@@ -39,6 +39,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           model: DeepSeek-V4.1-Flash-1214-aeso
           effort: high
+          timeout_minutes: 15
           fail_on: high
 ```
 

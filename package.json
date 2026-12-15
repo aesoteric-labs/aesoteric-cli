@@ -1,7 +1,7 @@
 {
   "name": "aesoteric-cli-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.1",
   "description": "Open-source multi-agent code review, automation, and security engine (@aesoteric/core, @aesoteric/cli, @aesoteric/action, @aesoteric/integrations)",
   "type": "module",
   "license": "MIT",

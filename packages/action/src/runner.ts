@@ -42,6 +42,28 @@ const VALID_MODES = new Set<ActionModeInput>(["auto", "review", "agent", "tag"])
 const VALID_EFFORTS = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
 const VALID_LEVELS = new Set<ReviewLevelSetting>(["auto", "quick", "standard", "deep"]);
 
+export const DEFAULT_ACTION_AGENT_MAX_TURNS = 40;
+export const DEFAULT_ACTION_TIMEOUT_MINUTES = 15;
+export const MIN_ACTION_TIMEOUT_MINUTES = 1;
+export const MAX_ACTION_TIMEOUT_MINUTES = 120;
+export const SOFT_TIMEOUT_GRACE_MS = 90_000;
+export const MIN_SOFT_REVIEW_TIMEOUT_MS = 60_000;
+
+/**
+ * Computes the graceful soft review deadline (90s before job timeout, minimum 60s)
+ * so pending LLM turns abort cleanly and partial findings, SARIF/JSON reports, and
+ * PR comments finish before GitHub/K8s sends SIGINT.
+ */
+export function computeSoftReviewTimeoutMs(
+  timeoutMinutes: number = DEFAULT_ACTION_TIMEOUT_MINUTES,
+): number {
+  const clampedMinutes = Math.max(
+    MIN_ACTION_TIMEOUT_MINUTES,
+    Math.min(MAX_ACTION_TIMEOUT_MINUTES, Math.floor(timeoutMinutes)),
+  );
+  return Math.max(MIN_SOFT_REVIEW_TIMEOUT_MS, clampedMinutes * 60_000 - SOFT_TIMEOUT_GRACE_MS);
+}
+
 function readInput(env: NodeJS.ProcessEnv, name: string): string {
   const key = `INPUT_${name.toUpperCase()}`;
   return (env[key] ?? "").trim();
@@ -55,13 +77,29 @@ function parseBoolInput(raw: string, defaultValue: boolean): boolean {
   throw new Error(`Invalid boolean input value: ${JSON.stringify(raw)}`);
 }
 
-function parsePositiveInt(raw: string, defaultValue: number, name: string): number {
+function parseIntInRange(
+  raw: string,
+  defaultValue: number,
+  name: string,
+  min: number,
+  max: number,
+): number {
   if (!raw) return defaultValue;
   const n = Number(raw);
-  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > 500) {
-    throw new Error(`Invalid ${name}: ${JSON.stringify(raw)} (expected integer 1..500)`);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`Invalid ${name}: ${JSON.stringify(raw)} (expected integer ${min}..${max})`);
   }
   return n;
+}
+
+function parseOptionalIntInRange(
+  raw: string,
+  name: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (!raw) return undefined;
+  return parseIntInRange(raw, min, name, min, max);
 }
 
 export function parseActionInputsFromEnv(env: NodeJS.ProcessEnv = process.env): ActionInputs {
@@ -103,6 +141,15 @@ export function parseActionInputsFromEnv(env: NodeJS.ProcessEnv = process.env): 
   const githubToken =
     readInput(env, "github_token") || env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || undefined;
 
+  const maxTurns = parseOptionalIntInRange(readInput(env, "max_turns"), "max_turns", 1, 500);
+  const timeoutMinutes = parseIntInRange(
+    readInput(env, "timeout_minutes"),
+    DEFAULT_ACTION_TIMEOUT_MINUTES,
+    "timeout_minutes",
+    MIN_ACTION_TIMEOUT_MINUTES,
+    MAX_ACTION_TIMEOUT_MINUTES,
+  );
+
   return {
     apiKey,
     githubToken,
@@ -127,7 +174,8 @@ export function parseActionInputsFromEnv(env: NodeJS.ProcessEnv = process.env): 
     strictZdr: parseBoolInput(readInput(env, "strict_zdr"), false),
     staticCheck: parseBoolInput(readInput(env, "static_check"), false),
     ...(readInput(env, "threat_model") ? { threatModelPath: path.resolve(readInput(env, "threat_model")) } : {}),
-    maxTurns: parsePositiveInt(readInput(env, "max_turns"), 40, "max_turns"),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    timeoutMinutes,
     ...(readInput(env, "sarif_path") ? { sarifPath: path.resolve(readInput(env, "sarif_path")) } : {}),
     ...(readInput(env, "report_path") ? { reportPath: path.resolve(readInput(env, "report_path")) } : {}),
   };
@@ -229,6 +277,10 @@ export interface RunAesotericActionOptions {
   /** Optional pre-resolved collaborator permission (bypasses REST lookup in unit tests). */
   actorPermission?: string;
   abortSignal?: AbortSignal;
+  /** Optional progress log sink (defaults to writing redacted, timestamped lines to process.stderr). */
+  onLog?: (line: string) => void;
+  /** Optional override for review soft-timeout ms (defaults to computeSoftReviewTimeoutMs(inputs.timeoutMinutes)). */
+  reviewTimeoutMs?: number;
 }
 
 export async function runAesotericAction(
@@ -237,9 +289,20 @@ export async function runAesotericAction(
   const { inputs } = options;
   let ctx = options.ctx;
   const secretsToRedact = collectRuntimeSecrets(inputs);
+  const logSink = options.onLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const logProgress = (message: string) => {
+    const safeMsg = redactActionSecrets(message, secretsToRedact);
+    const line = `[${new Date().toISOString()}] [aesoteric-action] ${safeMsg}`;
+    try {
+      logSink(line);
+    } catch {
+      // Never let progress logging break action execution
+    }
+  };
 
   const detected = detectActionMode(ctx, inputs);
   if (detected.mode === "skip") {
+    logProgress(`Skipping run: ${detected.reason}`);
     const skipped: ActionExecutionResult = {
       exitCode: 0,
       mode: "skip",
@@ -317,6 +380,7 @@ export async function runAesotericAction(
       `Security gate denied execution (${gate.denyCode ?? "DENIED"}): ${gate.denyReason ?? "unauthorized"}`,
       secretsToRedact,
     );
+    logProgress(errSummary);
     if (ctx.stepSummaryPath) {
       writeStepSummary(ctx.stepSummaryPath, `### Aesoteric Action Blocked\n\n${errSummary}`, secretsToRedact);
     }
@@ -384,20 +448,40 @@ export async function runAesotericAction(
       isRemoteUntrusted: detected.isPullRequest,
     });
 
+    const timeoutMinutes = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES;
+    const reviewTimeoutMs =
+      options.reviewTimeoutMs !== undefined
+        ? Math.max(1, Math.floor(options.reviewTimeoutMs))
+        : computeSoftReviewTimeoutMs(timeoutMinutes);
+    const extraInstructions = inputs.prompt.trim() || undefined;
+
+    logProgress(
+      `Starting review mode (event=${ctx.eventName}` +
+        `${detected.issueNumber !== undefined ? `, pr=#${detected.issueNumber}` : ""}` +
+        `, model=${inputs.model}, effort=${inputs.effort}, level=${inputs.level}` +
+        `, maxTurns=${inputs.maxTurns ?? "auto"}` +
+        `, timeout=${timeoutMinutes}m [soft-deadline=${(reviewTimeoutMs / 1000).toFixed(0)}s]` +
+        `, extraInstructions=${Boolean(extraInstructions)})`,
+    );
+
     const reviewOut = await runReviewWorkflow({
       source,
       stateStore: new InMemoryStateStore(),
       scope: LOCAL_TENANT_SCOPE,
       ephemeral: true,
+      ...(extraInstructions ? { extraInstructions } : {}),
       apiKey: inputs.apiKey,
       baseUrl: inputs.baseUrl,
       modelId: inputs.model,
       effort: inputs.effort,
       level: inputs.level,
+      ...(inputs.maxTurns !== undefined ? { maxTurnsFinder: inputs.maxTurns } : {}),
+      reviewTimeoutMs,
       threatModelPath: inputs.threatModelPath,
       staticCheck: inputs.staticCheck,
       strictZdr: inputs.strictZdr,
       abortSignal: options.abortSignal,
+      onLog: (line) => logProgress(line),
     });
 
     const safeMarkdown = redactActionSecrets(reviewOut.report.markdown, secretsToRedact);
@@ -410,6 +494,7 @@ export async function runAesotericAction(
         redactActionSecrets(formatSarifJson(reviewOut.report.findings), secretsToRedact),
       );
       sarifPath = inputs.sarifPath;
+      logProgress(`Wrote SARIF report to ${sarifPath}`);
     }
 
     let reportPath: string | undefined;
@@ -419,6 +504,7 @@ export async function runAesotericAction(
         redactActionSecrets(JSON.stringify(reviewOut.report, null, 2) + "\n", secretsToRedact),
       );
       reportPath = inputs.reportPath;
+      logProgress(`Wrote JSON report to ${reportPath}`);
     }
 
     let commentUrl: string | undefined;
@@ -438,9 +524,7 @@ export async function runAesotericAction(
           summaryBody: `Aesoteric Review posted inline annotations for commit \`${pr.head.sha.slice(0, 10)}\`.`,
         });
         if (inlineRes.fallbackToSummaryOnly && inlineRes.error) {
-          process.stderr.write(
-            `[aesoteric-action] Inline PR review fallback to summary comment: ${inlineRes.error}\n`,
-          );
+          logProgress(`Inline PR review fallback to summary comment: ${inlineRes.error}`);
         }
       }
 
@@ -450,6 +534,7 @@ export async function runAesotericAction(
         body: safeMarkdown,
       });
       commentUrl = posted.url;
+      logProgress(`Posted sticky review comment: ${commentUrl}`);
     }
 
     if (ctx.stepSummaryPath) {
@@ -458,6 +543,9 @@ export async function runAesotericAction(
 
     const breachedFailOn = Boolean(
       inputs.failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, inputs.failOn),
+    );
+    logProgress(
+      `Review completed (verdict=${reviewOut.report.verdict}, findings=${reviewOut.report.findings.length}, exitCode=${breachedFailOn ? 2 : 0})`,
     );
 
     const totalTurns = reviewOut.report.telemetry.agents.reduce((a, x) => a + (x.turnsCount ?? 0), 0);
@@ -537,6 +625,11 @@ export async function runAesotericAction(
       ].join("\n\n")
     : inputs.prompt.trim() || "Analyze the repository and summarize the current changes.";
 
+  const effectiveAgentMaxTurns = inputs.maxTurns ?? DEFAULT_ACTION_AGENT_MAX_TURNS;
+  logProgress(
+    `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, writeMode=${Boolean(gate.writeAuthorization)})`,
+  );
+
   try {
     const agentOut = await runAgentWorkflow({
       repoPath: ctx.repoPath,
@@ -545,7 +638,7 @@ export async function runAesotericAction(
       writeAuthorization: gate.writeAuthorization,
       allowBash: Boolean(gate.writeAuthorization && inputs.allowBash),
       jsonSchema: inputs.jsonSchema,
-      maxTurns: inputs.maxTurns,
+      maxTurns: effectiveAgentMaxTurns,
       apiKey: inputs.apiKey,
       baseUrl: inputs.baseUrl,
       modelId: inputs.model,
@@ -553,6 +646,9 @@ export async function runAesotericAction(
       strictZdr: inputs.strictZdr,
       abortSignal: options.abortSignal,
     });
+    logProgress(
+      `${detected.mode} mode completed (turns=${agentOut.turnsCount ?? 0}, toolCalls=${agentOut.toolCallsCount ?? 0})`,
+    );
 
     const safeSummary = redactActionSecrets(agentOut.summary, secretsToRedact);
     const structuredJson =

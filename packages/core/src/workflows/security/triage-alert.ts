@@ -26,7 +26,6 @@ import {
 import {
   DEFAULT_EFFORT,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_MAX_TURNS_FINDER,
   DEFAULT_PER_TURN_TIMEOUT_MS,
   DEFAULT_STREAM_TIMEOUT_MS,
   DEFAULT_TEMPERATURE,
@@ -56,7 +55,7 @@ import { remediateFindings, type RemediationReport, type RemediationTarget } fro
 import { createReadOnlyRepoTools } from "./repo-tools.js";
 
 export const DEFAULT_ALERT_TRIAGE_CONCURRENCY = 3;
-export const DEFAULT_ALERT_TRIAGE_MAX_TURNS = DEFAULT_MAX_TURNS_FINDER; // 500
+export const DEFAULT_ALERT_TRIAGE_MAX_TURNS = 500;
 export const DEFAULT_ALERT_TRIAGE_SOFT_WRAP_UP_TURN = 8;
 
 export type AlertSourceFormat = "sarif" | "cve_json" | "markdown";

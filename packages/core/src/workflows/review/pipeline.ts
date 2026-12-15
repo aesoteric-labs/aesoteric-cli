@@ -1,6 +1,15 @@
 import type { GitHubContextProvider, IncrementalReviewContext, LegacySeverityCounts, PipelineFinding, ReviewTelemetry, SeverityCounts, Finding as CanonicalFinding } from "../../core/schema/types.js";
 import { countCanonicalSeverities, pipelineFindingToCanonical } from "../../core/schema/types.js";
 
+export interface ReviewProgressEvent {
+  elapsedMs: number;
+  stage: "init" | "triage" | "finder" | "verifier" | "tie_breaker" | "complete" | "timeout" | "abort";
+  message: string;
+  agent?: string;
+  turn?: number;
+  toolName?: string;
+}
+
 export interface ReviewRequest {
   repoPath: string;
   baseSha: string;
@@ -8,6 +17,8 @@ export interface ReviewRequest {
   prNumber?: number;
   prTitle: string;
   prBody: string;
+  /** Optional trusted operator review instructions (e.g. Action `inputs.prompt` or CLI `--prompt`), strictly isolated from untrusted PR data. */
+  extraInstructions?: string;
   apiKey?: string;
   baseUrl?: string;
   modelId?: string;
@@ -39,6 +50,10 @@ export interface ReviewRequest {
   githubContext?: GitHubContextProvider;
   incremental?: IncrementalReviewContext;
   abortSignal?: AbortSignal;
+  /** Optional structured progress callback fired on stage, agent, turn, and timeout milestones. */
+  onProgress?: (event: ReviewProgressEvent) => void;
+  /** Optional plain-text progress callback receiving timestamped/elapsed review log lines. */
+  onLog?: (message: string) => void;
   verbose?: boolean;
 }
 
@@ -78,7 +93,6 @@ import {
   DEFAULT_EFFORT,
   DEFAULT_FINDER_CONCURRENCY,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_MAX_TURNS_FINDER,
   DEFAULT_MAX_TURNS_VERIFIER,
   DEFAULT_MIN_CONFIDENCE,
   DEFAULT_PER_TURN_TIMEOUT_MS,
@@ -92,6 +106,7 @@ import {
   mapEffortToThinkingLevel,
   readConversationTurnMetrics,
   readConversationUsage,
+  resolveFinderMaxTurns,
   summarizeUsageState,
   withEphemeralHarness,
 } from "../../core/runtime/models.js";
@@ -117,6 +132,21 @@ import type {
 export const DEFAULT_MAX_TURNS_TRIAGE = 4;
 export const DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2;
 export const DEFAULT_MAX_TOTAL_FINDERS = 5;
+export const SMALL_DIFF_MAX_FILES = 2;
+export const SMALL_DIFF_MAX_LINES = 150;
+export const SMALL_DIFF_MAX_TOTAL_FINDERS = 2;
+
+export function isSmallDiffPr(
+  snapshot: Pick<PrSnapshot, "changedFiles" | "nonLockfileChangedLines">,
+): boolean {
+  return (
+    snapshot.changedFiles.length <= SMALL_DIFF_MAX_FILES &&
+    snapshot.nonLockfileChangedLines <= SMALL_DIFF_MAX_LINES
+  );
+}
+
+const OPERATOR_INSTRUCTIONS_STAGE_REMINDER =
+  `**Operator Instructions Active:** Follow the trusted \`<operator_instructions>\` block in the system prompt alongside this brief (while still upholding read-only and concrete code-verification rules).`;
 
 const FINDER_BATCHING_AND_CONVERGENCE = [
   `### Execution Discipline (Parallel Batching & Convergence)`,
@@ -301,9 +331,16 @@ export function classifyReviewLevel(
   };
 }
 
-export function selectFinderLenses(level: ResolvedReviewLevel): FinderLensSpec[] {
+export function selectFinderLenses(
+  level: ResolvedReviewLevel,
+  options?: { smallDiff?: boolean },
+): FinderLensSpec[] {
   if (level === "quick") {
     return [QUICK_UNIFIED_LENS];
+  }
+  if (options?.smallDiff) {
+    // Small 1-2 file PRs (<= 150 lines): cap at 2 crisp lenses (primary correctness/wiring + security)
+    return [FINDER_LENSES[0], FINDER_LENSES[2]];
   }
   if (level === "deep") {
     return [...FINDER_LENSES, ARCHITECTURE_CONTRACTS_LENS];
@@ -315,17 +352,20 @@ export function buildTriagePrompt(
   snapshot: Pick<PrSnapshot, "changedFiles" | "nonLockfileChangedLines" | "filteredLockfiles">,
   requestedLevel: ReviewLevelSetting,
   deterministicHint: { level: ResolvedReviewLevel; reason: string },
-  options?: { diffInlined?: boolean },
+  options?: { diffInlined?: boolean; hasOperatorInstructions?: boolean },
 ): string {
   const diffInlined = options?.diffInlined ?? true;
+  const smallDiff = isSmallDiffPr(snapshot);
   const levelConstraint =
     requestedLevel !== "auto"
       ? `**Operator Override:** The caller explicitly requested \`--level ${requestedLevel}\`. You MUST set \`review_level: "${requestedLevel}"\` and size your specialist team accordingly (` +
         (requestedLevel === "quick"
           ? `1 focused unified specialist, rollouts=1`
-          : requestedLevel === "standard"
-            ? `2-3 crisp, non-overlapping specialists`
-            : `3-4 crisp, non-overlapping specialists`) +
+          : smallDiff
+            ? `at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} crisp, non-overlapping specialists with rollouts=1`
+            : requestedLevel === "standard"
+              ? `2-3 crisp, non-overlapping specialists`
+              : `3-4 crisp, non-overlapping specialists`) +
         `).`
       : `**Auto Level Selection:** Heuristic baseline suggests \`${deterministicHint.level}\` (${deterministicHint.reason}), based on ${snapshot.changedFiles.length} changed file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile changed line(s). Choose the true \`review_level\` (\`quick\`, \`standard\`, or \`deep\`) from the actual code risk.`;
 
@@ -333,7 +373,7 @@ export function buildTriagePrompt(
     ? `The complete PR diff is already included above. Do NOT call any file-reading or search tools — immediately call \`submit_triage\` on this turn with 2–4 crisp, non-overlapping specialist briefs (designing an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers**, or 1 unified specialist for trivial \`quick\` PRs).`
     : `Inspect the untrusted PR snapshot above (manifest and diff stat; if you need \`git_diff(path=...)\` or \`read_file(...)\` to clarify ambiguous risk on key files, batch independent lookups in parallel in a single turn and stay well within ${DEFAULT_MAX_TURNS_TRIAGE} turns) and design an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers** (or 1 unified specialist for trivial \`quick\` PRs).`;
 
-  return [
+  const lines = [
     `## Your Role: Stage 0 — Dynamic Triage Orchestrator`,
     ``,
     inspectionDirective,
@@ -345,14 +385,31 @@ export function buildTriagePrompt(
     `2. **Mandatory Security Coverage:** Whenever \`review_level !== "quick"\` OR \`is_high_risk === true\`, you MUST include **1 specialist with \`is_security: true\`** dedicated to Daybreak attack-path security auditing grounded in \`<threat_model>\`. (\`submit_triage\` will reject non-quick / high-risk plans missing an \`is_security: true\` specialist.)`,
     `3. **Surgical Multi-Rollout (Security Primary Only):** Reserve \`rollouts: 2\` **ONLY for the single primary \`is_security: true\` specialist** when \`is_high_risk === true\` or \`review_level === "deep"\` so two independent stochastic rollouts converge on subtle attack paths. Set \`rollouts: 1\` for all non-security specialists (total Finder runs are capped at ${DEFAULT_MAX_TOTAL_FINDERS}).`,
     `4. **Avoid Bloat on Trivial PRs:** For small, low-risk PRs (\`review_level: "quick"\`, \`is_high_risk: false\`), emit 1 crisp unified specialist with \`rollouts: 1\`.`,
-    `5. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
-  ].join("\n");
+  ];
+
+  if (smallDiff) {
+    lines.push(
+      `5. **Small-Diff Specialist Budget (ENFORCED):** This PR changes only ${snapshot.changedFiles.length} file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile line(s) (<= ${SMALL_DIFF_MAX_FILES} files and <= ${SMALL_DIFF_MAX_LINES} lines). Emit **at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} specialist(s)** with \`rollouts: 1\` (e.g., 1 primary correctness/wiring specialist + 1 security specialist if high-risk, or 1 unified specialist if low-risk). Extra specialists or \`rollouts: 2\` will be capped to ${SMALL_DIFF_MAX_TOTAL_FINDERS} total Finder runs.`,
+      `6. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
+    );
+  } else {
+    lines.push(
+      `5. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
+    );
+  }
+
+  if (options?.hasOperatorInstructions) {
+    lines.push(``, OPERATOR_INSTRUCTIONS_STAGE_REMINDER);
+  }
+
+  return lines.join("\n");
 }
 
 export function buildDynamicFinderPrompt(
   spec: TriageSpecialist,
   rolloutIndex?: number,
   totalRollouts?: number,
+  options?: { hasOperatorInstructions?: boolean },
 ): string {
   const rolloutHeader =
     totalRollouts && totalRollouts > 1 && rolloutIndex
@@ -366,6 +423,7 @@ export function buildDynamicFinderPrompt(
           `*(Also inspect cross-file callers, middleware, configs, migrations, K8s/CI manifests, and tests outside this list whenever needed to prove or disprove a defect.)*`,
         ].join("\n")
       : `Inspect all relevant changed files and cross-file callers/configs/tests using your read-only tools.`;
+  const operatorNote = options?.hasOperatorInstructions ? [``, OPERATOR_INSTRUCTIONS_STAGE_REMINDER] : [];
 
   if (spec.is_security) {
     return [
@@ -373,6 +431,7 @@ export function buildDynamicFinderPrompt(
       ``,
       `### Tailored Mission`,
       spec.focus_prompt,
+      ...operatorNote,
       ``,
       focusFilesBlock,
       ``,
@@ -395,6 +454,7 @@ export function buildDynamicFinderPrompt(
     ``,
     `### Tailored Mission`,
     spec.focus_prompt,
+    ...operatorNote,
     ``,
     focusFilesBlock,
     ``,
@@ -423,8 +483,8 @@ export interface ExpandedFinderRun {
 /**
  * Expands a validated Stage 0 `TriageSubmission` into Stage 1 Finder runs,
  * allowing `rollouts: 2` (`#r1`, `#r2`) ONLY on the single primary `is_security: true`
- * specialist when `is_high_risk || effectiveLevel === "deep"`, while enforcing
- * a strict cap on total Finder runs (default <= 5).
+ * specialist when `is_high_risk || effectiveLevel === "deep"` (and NOT on small diffs),
+ * while enforcing a strict cap on total Finder runs (<= 2 on small diffs, default <= 5).
  */
 export function expandTriageSpecialistsToFinders(
   triage: TriageSubmission,
@@ -432,23 +492,42 @@ export function expandTriageSpecialistsToFinders(
     allowMultiRollout?: boolean;
     maxTotalFinders?: number;
     requestedLevel?: ReviewLevelSetting;
+    smallDiff?: boolean;
+    hasOperatorInstructions?: boolean;
   } = {},
 ): {
   effectiveLevel: ResolvedReviewLevel;
   runs: ExpandedFinderRun[];
 } {
-  const allowMultiRollout = options.allowMultiRollout ?? true;
-  const maxTotalFinders = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS);
+  const smallDiff = Boolean(options.smallDiff);
+  const allowMultiRollout = smallDiff ? false : (options.allowMultiRollout ?? true);
+  const requestedMax = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS);
+  const maxTotalFinders = smallDiff
+    ? Math.min(requestedMax, SMALL_DIFF_MAX_TOTAL_FINDERS)
+    : requestedMax;
   const effectiveLevel: ResolvedReviewLevel =
     options.requestedLevel && options.requestedLevel !== "auto" ? options.requestedLevel : triage.review_level;
 
-  let specialists = triage.specialists.slice(0, Math.min(5, maxTotalFinders));
+  const specialistCap = Math.min(5, maxTotalFinders);
+  let specialists = triage.specialists.slice(0, specialistCap);
+  if (
+    triage.specialists.length > specialistCap &&
+    specialistCap >= 2 &&
+    options.requestedLevel !== "quick" &&
+    !specialists.some((s) => s.is_security)
+  ) {
+    // Preserve mandatory security coverage when capping specialists (e.g., small high-risk PRs -> [primary, security])
+    const primarySecurity = triage.specialists.find((s) => s.is_security);
+    if (primarySecurity) {
+      specialists = [...specialists.slice(0, specialistCap - 1), primarySecurity];
+    }
+  }
   if (options.requestedLevel === "quick" && specialists.length > 1) {
     specialists = specialists.slice(0, 1);
   }
 
   // Allow rollouts: 2 ONLY on the single primary is_security: true specialist when high-risk or deep
-  // and within the maxTotalFinders budget (default <= 5).
+  // (never on small diffs) and within the maxTotalFinders budget (default <= 5).
   const eligibleForSecurityDualRollout =
     allowMultiRollout &&
     effectiveLevel !== "quick" &&
@@ -461,6 +540,7 @@ export function expandTriageSpecialistsToFinders(
     idx === primarySecurityIdx && remainingExtras >= 1 ? 2 : 1,
   );
 
+  const briefOpts = options.hasOperatorInstructions ? { hasOperatorInstructions: true } : undefined;
   const runs: ExpandedFinderRun[] = [];
   specialists.forEach((spec, idx) => {
     const count = finalRollouts[idx];
@@ -470,7 +550,7 @@ export function expandTriageSpecialistsToFinders(
           lens: `${spec.id}#r${r}`,
           specialistId: spec.id,
           label: `${spec.label} (Rollout ${r}/2)`,
-          brief: buildDynamicFinderPrompt(spec, r, 2),
+          brief: buildDynamicFinderPrompt(spec, r, 2, briefOpts),
           isSecurity: spec.is_security,
           rolloutIndex: r,
           totalRollouts: 2,
@@ -481,7 +561,7 @@ export function expandTriageSpecialistsToFinders(
         lens: spec.id,
         specialistId: spec.id,
         label: spec.label,
-        brief: buildDynamicFinderPrompt(spec, 1, 1),
+        brief: buildDynamicFinderPrompt(spec, 1, 1, briefOpts),
         isSecurity: spec.is_security,
         rolloutIndex: 1,
         totalRollouts: 1,
@@ -520,6 +600,7 @@ export function buildTieBreakerPrompt(
   cluster: CandidateCluster,
   verifier1: VerificationSubmission,
   minConfidence: number,
+  options?: { hasOperatorInstructions?: boolean },
 ): string {
   const contestedReasons: string[] = [];
   if (cluster.primary.severity === "important" || cluster.members.some((m) => m.severity === "important")) {
@@ -588,6 +669,7 @@ export function buildTieBreakerPrompt(
     `### 2. Verifier #1's Contested Drop Ruling`,
     `- **Verifier #1 Outcome:** ${v1Summary}`,
     `- **Verifier #1 Drop Reason:** ${verifier1.reason}`,
+    ...(options?.hasOperatorInstructions ? [``, OPERATOR_INSTRUCTIONS_STAGE_REMINDER] : []),
   ].join("\n");
 }
 
@@ -703,7 +785,11 @@ export function clusterCandidates(rawCandidates: CandidateFinding[]): CandidateC
   });
 }
 
-export function buildCandidateVerifierPrompt(cluster: CandidateCluster, minConfidence: number): string {
+export function buildCandidateVerifierPrompt(
+  cluster: CandidateCluster,
+  minConfidence: number,
+  options?: { hasOperatorInstructions?: boolean },
+): string {
   const consensusNote =
     cluster.lenses.length >= 2
       ? `**MULTI-LENS CONSENSUS (${cluster.lenses.length} independent Finder lenses flagged this location: ${cluster.lenses.join(", ")})** — require strong, direct code proof before dropping!`
@@ -762,6 +848,7 @@ export function buildCandidateVerifierPrompt(cluster: CandidateCluster, minConfi
     `### Candidate Cluster #${cluster.clusterId} to Verify`,
     ``,
     memberBlocks,
+    ...(options?.hasOperatorInstructions ? [``, OPERATOR_INSTRUCTIONS_STAGE_REMINDER] : []),
   ].join("\n");
 }
 
@@ -908,6 +995,8 @@ interface OrchestratorInput {
   enableMultiRollout: boolean;
   enableTieBreaker: boolean;
   requestedLevel: ReviewLevelSetting;
+  smallDiff: boolean;
+  hasOperatorInstructions: boolean;
   fallbackLevel: ResolvedReviewLevel;
   fallbackLevelReason: string;
   triageBrief: string;
@@ -916,7 +1005,7 @@ interface OrchestratorInput {
   triageInlineOnly: boolean;
   fallbackFinderSpecs: Array<{ lens: FinderLensId; brief: string }>;
   finderThinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
-  finderMaxTurns: number;
+  explicitFinderMaxTurns?: number;
   finderConcurrency: number;
   verifierThinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
   verifierMaxTurns: number;
@@ -1194,6 +1283,7 @@ async function runAgentConversation<TResult>(params: {
   getResult: (conversationId: ConversationId) => TResult | undefined;
   parseFallback: (answerText: string) => TResult | undefined;
   onConversationReady?: (conversationId: ConversationId) => void;
+  shouldAbortNudge?: () => boolean;
   context: never;
 }): Promise<{
   conversationId?: ConversationId;
@@ -1257,7 +1347,7 @@ async function runAgentConversation<TResult>(params: {
   }
 
   // If the model ended with text or hit turn_limit without calling the terminal tool, nudge once cleanly!
-  if (settled.status === "done" || settled.reason === "turn_limit") {
+  if (!params.shouldAbortNudge?.() && (settled.status === "done" || settled.reason === "turn_limit")) {
     await params.runtime.commit(async (tx) => {
       await configure(tx as never, convId!, { maxTurns: 3 });
       return undefined;
@@ -1316,7 +1406,8 @@ export async function runAesotericReview(
   const finderEffort: ReasoningEffort = request.finderEffort ?? baseEffort;
   const verifierEffort: ReasoningEffort = request.verifierEffort ?? baseEffort;
   const triageEffort: ReasoningEffort = baseEffort;
-  const maxTurnsFinder = request.maxTurnsFinder ?? DEFAULT_MAX_TURNS_FINDER;
+  const explicitFinderMaxTurns =
+    request.maxTurnsFinder !== undefined ? Math.max(1, Math.floor(request.maxTurnsFinder)) : undefined;
   const maxTurnsVerifier = request.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER;
   const softWrapUpAfterTurns =
     request.softWrapUpAfterTurns !== undefined
@@ -1343,11 +1434,36 @@ export async function runAesotericReview(
   const finderConcurrency = Math.max(1, request.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY);
   const verifierConcurrency = Math.max(1, request.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY);
   const requestedLevel: ReviewLevelSetting = request.level ?? "auto";
+  const normalizedExtraInstructions = request.extraInstructions?.trim() || undefined;
+  const hasOperatorInstructions = Boolean(normalizedExtraInstructions);
 
-  const log = (msg: string) => {
+  const emitProgress = (
+    stage: ReviewProgressEvent["stage"],
+    msg: string,
+    extra?: Pick<ReviewProgressEvent, "agent" | "turn" | "toolName">,
+  ) => {
+    const elapsedMs = Date.now() - overallStart;
+    const formatted = `[aesoteric-review +${(elapsedMs / 1000).toFixed(1)}s] ${msg}`;
     if (request.verbose) {
-      console.error(`[aesoteric-review +${((Date.now() - overallStart) / 1000).toFixed(1)}s] ${msg}`);
+      console.error(formatted);
     }
+    if (request.onLog) {
+      try {
+        request.onLog(formatted);
+      } catch {
+        // Never let a logger callback break review execution
+      }
+    }
+    if (request.onProgress) {
+      try {
+        request.onProgress({ elapsedMs, stage, message: msg, ...extra });
+      } catch {
+        // Never let a progress listener break review execution
+      }
+    }
+  };
+  const log = (msg: string, stage: ReviewProgressEvent["stage"] = "init") => {
+    emitProgress(stage, msg);
   };
 
   // Build PR snapshot (lockfile filtering, risk ordering, nested base-ref instructions, nonce XML framing, headSha check)
@@ -1392,22 +1508,25 @@ export async function runAesotericReview(
   }
 
   const deterministicLevel = classifyReviewLevel(snapshot, requestedLevel);
-  const fallbackLenses = selectFinderLenses(deterministicLevel.level);
+  const smallDiff = isSmallDiffPr(snapshot);
+  const fallbackLenses = selectFinderLenses(deterministicLevel.level, { smallDiff });
 
   // Strict trust boundary & two-message KV prefix layout:
-  // - `messages[0]` (`system`): 100% trusted policy + base-ref rules + base-ref threat model + static hints (ZERO untrusted PR data!)
+  // - `messages[0]` (`system`): 100% trusted policy + base-ref rules + base-ref threat model + optional trusted operator instructions (ZERO untrusted PR data!)
   // - `messages[1]` (`user[0]`): byte-identical nonce-wrapped untrusted PR metadata + risk-ordered manifest + conditional inline diff
   // - `messages[2]` (`user[1]`): unique per-agent brief (Triage, Finder, Verifier, or Tie-Breaker)
-  const sharedSystemPrompt = buildTrustedSystemPrompt(snapshot);
+  const sharedSystemPrompt = buildTrustedSystemPrompt(snapshot, normalizedExtraInstructions);
   const sharedUserPrPrefix = buildSharedUserPrPrefix(snapshot, inlineDiffMaxChars);
   const diffInlined = snapshot.unifiedDiff.length <= inlineDiffMaxChars;
   log(
     `Built shared prefix (system=${sharedSystemPrompt.length} chars, userPrPrefix=${sharedUserPrPrefix.length} chars, ` +
       `diff=${snapshot.unifiedDiff.length} chars [${diffInlined ? "inline" : "manifest-only"}], ` +
       `triage=${enableTriage}, multiRollout=${enableMultiRollout}, tieBreaker=${enableTieBreaker}, ` +
+      `smallDiff=${smallDiff}, operatorInstructions=${hasOperatorInstructions}, ` +
       `fallbackLevel=${deterministicLevel.level} [${deterministicLevel.reason}], ` +
-      `files=${snapshot.changedFiles.length}, filtered=${snapshot.filteredLockfiles.length}, ` +
+      `files=${snapshot.changedFiles.length}, lines=${snapshot.nonLockfileChangedLines}, filtered=${snapshot.filteredLockfiles.length}, ` +
       `instructions=[${snapshot.instructions.loadedFiles.join(",")}], threat_model=${snapshot.threatModel.source})`,
+    "init",
   );
 
   // Dynamic first-chunk KV pre-warm barrier (used when --no-triage launches static Finders)
@@ -1422,6 +1541,64 @@ export async function runAesotericReview(
     };
   });
 
+  let timedOut = false;
+  let externallyAborted = false;
+  const softTimeoutController = new AbortController();
+  const isStopped = () => timedOut || externallyAborted || Boolean(request.abortSignal?.aborted);
+  const modelAbortSignal = request.abortSignal
+    ? AbortSignal.any([request.abortSignal, softTimeoutController.signal])
+    : softTimeoutController.signal;
+
+  const conversationMeta = new Map<
+    ConversationId,
+    { stage: ReviewProgressEvent["stage"]; label: string }
+  >();
+
+  const partialState: {
+    triageStartedAt?: number;
+    triageConversationId?: ConversationId;
+    triageResult?: TriageTaskOutput;
+    triageStatus: "completed" | "fallback" | "disabled";
+    triageDurationMs: number;
+    triageRationale?: string;
+    reviewLevel: ResolvedReviewLevel;
+    reviewLevelReason: string;
+    specialistsCount: number;
+    plannedFinderLenses: FinderLensId[];
+    startedFinderConversations: Map<FinderLensId, ConversationId>;
+    completedFinders: Map<FinderLensId, FinderTaskOutput>;
+    findersStartedAt?: number;
+    findersDurationMs: number;
+    clusters: CandidateCluster[];
+    startedVerifierConversations: Map<number, ConversationId>;
+    completedVerifiers: Map<number, VerifyCandidateTaskOutput>;
+    verifierStartedAt?: number;
+    verifierDurationMs: number;
+    contestedItems: Array<{ cluster: CandidateCluster; verifier1: VerificationSubmission }>;
+    startedTieBreakerConversations: Map<number, ConversationId>;
+    completedTieBreakers: Map<number, TieBreakerTaskOutput>;
+    tieBreakerStartedAt?: number;
+    tieBreakerDurationMs: number;
+  } = {
+    triageStatus: enableTriage ? "fallback" : "disabled",
+    triageDurationMs: 0,
+    reviewLevel: deterministicLevel.level,
+    reviewLevelReason: deterministicLevel.reason,
+    specialistsCount: fallbackLenses.length,
+    plannedFinderLenses: [],
+    startedFinderConversations: new Map(),
+    completedFinders: new Map(),
+    findersDurationMs: 0,
+    clusters: [],
+    startedVerifierConversations: new Map(),
+    completedVerifiers: new Map(),
+    verifierDurationMs: 0,
+    contestedItems: [],
+    startedTieBreakerConversations: new Map(),
+    completedTieBreakers: new Map(),
+    tieBreakerDurationMs: 0,
+  };
+
   const { models, providerId, modelId, baseUrl } = createAesotericModels({
     baseUrl: request.baseUrl,
     modelId: request.modelId,
@@ -1431,10 +1608,10 @@ export async function runAesotericReview(
     topP,
     perTurnTimeoutMs,
     strictZdr,
-    abortSignal: request.abortSignal,
+    abortSignal: modelAbortSignal,
     onFirstChunk: () => {
       if (!prewarmDone) {
-        log(`First streamed chunk received — shared KV prefix pre-warmed`);
+        log(`First streamed chunk received — shared KV prefix pre-warmed`, "init");
         resolvePrewarm();
       }
     },
@@ -1455,6 +1632,16 @@ export async function runAesotericReview(
     sharedSystemPrompt,
     githubContext: request.githubContext,
     softWrapUpAfterTurns,
+    onTurnProgress: ({ conversationId, turn, toolName, softWrapUpTriggered }) => {
+      const meta = conversationMeta.get(conversationId);
+      const label = meta?.label ?? `Agent`;
+      const stage = meta?.stage ?? "finder";
+      emitProgress(
+        stage,
+        `${label} turn ${turn} (${toolName})${softWrapUpTriggered ? " — soft wrap-up note injected" : ""}`,
+        { agent: label, turn, toolName },
+      );
+    },
   });
 
   // Stage 0: Dynamic Triage Orchestrator task (also warms the exact shared KV prefix for Stage 1!)
@@ -1465,8 +1652,11 @@ export async function runAesotericReview(
     phases: {
       run: async (task, runtime, context) => {
         const startedAt = Date.now();
-        log(
+        partialState.triageStartedAt = startedAt;
+        emitProgress(
+          "triage",
           `Stage 0 Triage started (effort=${triageEffort}, maxTurns=${task.input.maxTurns}, inlineOnly=${task.input.inlineOnly})`,
+          { agent: "Triage (Stage 0)" },
         );
         const runRes = await runAgentConversation<TriageSubmission>({
           runtime: runtime as never,
@@ -1479,15 +1669,21 @@ export async function runAesotericReview(
           toolName: "submit_triage",
           getResult: (convId) => triageSubmissions.get(convId),
           parseFallback: tryParseFallbackTriageJson,
-          onConversationReady: (convId) =>
-            registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly }),
+          onConversationReady: (convId) => {
+            partialState.triageConversationId = convId;
+            conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" });
+            registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
+          },
+          shouldAbortNudge: isStopped,
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
-        log(
+        emitProgress(
+          "triage",
           `Stage 0 Triage ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s` +
             `${runRes.result ? ` (level=${runRes.result.review_level}, highRisk=${runRes.result.is_high_risk}, specialists=${runRes.result.specialists.length})` : ""}` +
             `${runRes.error ? ` — ${runRes.error}` : ""}`,
+          { agent: "Triage (Stage 0)" },
         );
         const result: TriageTaskOutput = {
           conversationId: runRes.conversationId,
@@ -1496,6 +1692,8 @@ export async function runAesotericReview(
           status: runRes.status,
           ...(runRes.error ? { error: runRes.error } : {}),
         };
+        partialState.triageResult = result;
+        partialState.triageDurationMs = durationMs;
         await runtime.commit(
           () => ({ status: "terminal", outcome: { status: "completed", result } }),
           context,
@@ -1524,7 +1722,12 @@ export async function runAesotericReview(
         }
 
         const startedAt = Date.now();
-        log(`Stage 1 Finder (${task.input.lens}) started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`);
+        const agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        emitProgress(
+          "finder",
+          `${agentLabel} started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`,
+          { agent: agentLabel },
+        );
         let runRes;
         try {
           runRes = await runAgentConversation<SubmissionPayload>({
@@ -1538,7 +1741,12 @@ export async function runAesotericReview(
             toolName: "submit_findings",
             getResult: (convId) => submissions.get(convId),
             parseFallback: tryParseFallbackJson,
-            onConversationReady: (convId) => registerFinderConversation(convId),
+            onConversationReady: (convId) => {
+              partialState.startedFinderConversations.set(task.input.lens, convId);
+              conversationMeta.set(convId, { stage: "finder", label: agentLabel });
+              registerFinderConversation(convId);
+            },
+            shouldAbortNudge: isStopped,
             context: context as never,
           });
         } finally {
@@ -1551,9 +1759,11 @@ export async function runAesotericReview(
           ...f,
           lens: task.input.lens,
         }));
-        log(
-          `Stage 1 Finder (${task.input.lens}) ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s ` +
+        emitProgress(
+          "finder",
+          `${agentLabel} ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s ` +
             `(${candidateFindings.length} candidate(s))${runRes.error ? ` — ${runRes.error}` : ""}`,
+          { agent: agentLabel },
         );
         const result: FinderTaskOutput = {
           lens: task.input.lens,
@@ -1563,6 +1773,7 @@ export async function runAesotericReview(
           status: runRes.status,
           ...(runRes.error ? { error: runRes.error } : {}),
         };
+        partialState.completedFinders.set(task.input.lens, result);
         await runtime.commit(
           () => ({ status: "terminal", outcome: { status: "completed", result } }),
           context,
@@ -1586,9 +1797,12 @@ export async function runAesotericReview(
       run: async (task, runtime, context) => {
         const startedAt = Date.now();
         const { cluster } = task.input;
-        log(
-          `Stage 2 Verifier (#${cluster.clusterId} ${cluster.path}:${cluster.start_line}-${cluster.end_line}) started ` +
+        const agentLabel = `Stage 2 Verifier (#${cluster.clusterId})`;
+        emitProgress(
+          "verifier",
+          `${agentLabel} (${cluster.path}:${cluster.start_line}-${cluster.end_line}) started ` +
             `(effort=${verifierEffort}, maxTurns=${task.input.maxTurns}, lenses=[${cluster.lenses.join(",")}])`,
+          { agent: agentLabel },
         );
         const runRes = await runAgentConversation<VerificationSubmission>({
           runtime: runtime as never,
@@ -1601,14 +1815,21 @@ export async function runAesotericReview(
           toolName: "submit_verification",
           getResult: (convId) => verifications.get(convId),
           parseFallback: tryParseFallbackVerificationJson,
-          onConversationReady: (convId) => registerCandidateVerifierConversation(convId, cluster.primary),
+          onConversationReady: (convId) => {
+            partialState.startedVerifierConversations.set(cluster.clusterId, convId);
+            conversationMeta.set(convId, { stage: "verifier", label: agentLabel });
+            registerCandidateVerifierConversation(convId, cluster.primary);
+          },
+          shouldAbortNudge: isStopped,
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
-        log(
-          `Stage 2 Verifier (#${cluster.clusterId}) ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s` +
+        emitProgress(
+          "verifier",
+          `${agentLabel} ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s` +
             `${runRes.result ? ` (decision=${runRes.result.decision}, confidence=${runRes.result.confidence})` : ""}` +
             `${runRes.error ? ` — ${runRes.error}` : ""}`,
+          { agent: agentLabel },
         );
         const result: VerifyCandidateTaskOutput = {
           cluster,
@@ -1618,6 +1839,7 @@ export async function runAesotericReview(
           status: runRes.status,
           ...(runRes.error ? { error: runRes.error } : {}),
         };
+        partialState.completedVerifiers.set(cluster.clusterId, result);
         await runtime.commit(
           () => ({ status: "terminal", outcome: { status: "completed", result } }),
           context,
@@ -1637,9 +1859,12 @@ export async function runAesotericReview(
       run: async (task, runtime, context) => {
         const startedAt = Date.now();
         const { cluster } = task.input;
-        log(
-          `Stage 2B Tie-Breaker (#${cluster.clusterId} ${cluster.path}:${cluster.start_line}-${cluster.end_line}) started ` +
+        const agentLabel = `Stage 2B Tie-Breaker (#${cluster.clusterId})`;
+        emitProgress(
+          "tie_breaker",
+          `${agentLabel} (${cluster.path}:${cluster.start_line}-${cluster.end_line}) started ` +
             `(effort=${verifierEffort}, maxTurns=${task.input.maxTurns}, lenses=[${cluster.lenses.join(",")}])`,
+          { agent: agentLabel },
         );
         const runRes = await runAgentConversation<VerificationSubmission>({
           runtime: runtime as never,
@@ -1652,14 +1877,21 @@ export async function runAesotericReview(
           toolName: "submit_verification",
           getResult: (convId) => verifications.get(convId),
           parseFallback: tryParseFallbackVerificationJson,
-          onConversationReady: (convId) => registerCandidateVerifierConversation(convId, cluster.primary),
+          onConversationReady: (convId) => {
+            partialState.startedTieBreakerConversations.set(cluster.clusterId, convId);
+            conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel });
+            registerCandidateVerifierConversation(convId, cluster.primary);
+          },
+          shouldAbortNudge: isStopped,
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
-        log(
-          `Stage 2B Tie-Breaker (#${cluster.clusterId}) ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s` +
+        emitProgress(
+          "tie_breaker",
+          `${agentLabel} ${runRes.status} in ${(durationMs / 1000).toFixed(1)}s` +
             `${runRes.result ? ` (decision=${runRes.result.decision}, confidence=${runRes.result.confidence})` : ""}` +
             `${runRes.error ? ` — ${runRes.error}` : ""}`,
+          { agent: agentLabel },
         );
         const result: TieBreakerTaskOutput = {
           cluster,
@@ -1669,6 +1901,7 @@ export async function runAesotericReview(
           status: runRes.status,
           ...(runRes.error ? { error: runRes.error } : {}),
         };
+        partialState.completedTieBreakers.set(cluster.clusterId, result);
         await runtime.commit(
           () => ({ status: "terminal", outcome: { status: "completed", result } }),
           context,
@@ -1770,6 +2003,20 @@ export async function runAesotericReview(
           specialistsCount: finderLaunchSpecs.length,
         };
         const findersStartedAt = Date.now();
+        const finderMaxTurns = resolveFinderMaxTurns(
+          triageCtx.reviewLevel,
+          task.input.explicitFinderMaxTurns,
+        );
+        partialState.triageStatus = triageCtx.triageStatus;
+        partialState.reviewLevel = triageCtx.reviewLevel;
+        partialState.reviewLevelReason = triageCtx.reviewLevelReason;
+        partialState.specialistsCount = triageCtx.specialistsCount;
+        partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
+        partialState.findersStartedAt = findersStartedAt;
+        emitProgress(
+          "finder",
+          `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
+        );
         const batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length);
         const usePrewarmBarrier = !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         await runtime.commit(async (tx) => {
@@ -1783,7 +2030,7 @@ export async function runAesotericReview(
                 lens: spec.lens,
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
-                maxTurns: task.input.finderMaxTurns,
+                maxTurns: finderMaxTurns,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -1813,6 +2060,10 @@ export async function runAesotericReview(
       },
       after_triage: async (task, runtime, context) => {
         if (task.state.checkpoint.phase !== "after_triage") return;
+        if (isStopped()) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+          return;
+        }
         const { triageTaskId, triageStartedAt } = task.state.checkpoint;
         const triageDurationMs = Date.now() - triageStartedAt;
         const [triageOutcome] = await runtime.outcomes([triageTaskId], context);
@@ -1835,6 +2086,8 @@ export async function runAesotericReview(
             allowMultiRollout: task.input.enableMultiRollout,
             maxTotalFinders: DEFAULT_MAX_TOTAL_FINDERS,
             requestedLevel: task.input.requestedLevel,
+            smallDiff: task.input.smallDiff,
+            hasOperatorInstructions: task.input.hasOperatorInstructions,
           });
           triageCtx = {
             triageResult,
@@ -1846,14 +2099,15 @@ export async function runAesotericReview(
               task.input.requestedLevel !== "auto"
                 ? `triage (override: ${task.input.requestedLevel}): ${triageResult.triage.rationale}`
                 : `triage: ${triageResult.triage.rationale}`,
-            specialistsCount: triageResult.triage.specialists.length,
+            specialistsCount: new Set(expanded.runs.map((r) => r.specialistId)).size,
           };
           finderLaunchSpecs = expanded.runs.map((r) => ({ lens: r.lens, brief: r.brief }));
           // Stage 0 Triage already warmed the exact shared KV prefix -> launch batch 1 at 0ms!
           usePrewarmBarrier = false;
         } else {
           // Graceful deterministic fallback — never abort the review!
-          log(
+          emitProgress(
+            "triage",
             `Stage 0 Triage did not produce a valid plan (${triageResult.error ?? "unknown"}) — falling back to deterministic ${task.input.fallbackLevel} lenses`,
           );
           triageCtx = {
@@ -1872,6 +2126,23 @@ export async function runAesotericReview(
         }
 
         const findersStartedAt = Date.now();
+        const finderMaxTurns = resolveFinderMaxTurns(
+          triageCtx.reviewLevel,
+          task.input.explicitFinderMaxTurns,
+        );
+        partialState.triageResult = triageCtx.triageResult;
+        partialState.triageStatus = triageCtx.triageStatus;
+        partialState.triageDurationMs = triageCtx.triageDurationMs;
+        partialState.triageRationale = triageCtx.triageRationale;
+        partialState.reviewLevel = triageCtx.reviewLevel;
+        partialState.reviewLevelReason = triageCtx.reviewLevelReason;
+        partialState.specialistsCount = triageCtx.specialistsCount;
+        partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
+        partialState.findersStartedAt = findersStartedAt;
+        emitProgress(
+          "finder",
+          `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
+        );
         const batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length);
         await runtime.commit(async (tx) => {
           const activeTaskIds: TaskId<FinderTaskOutput>[] = [];
@@ -1884,7 +2155,7 @@ export async function runAesotericReview(
                 lens: spec.lens,
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
-                maxTurns: task.input.finderMaxTurns,
+                maxTurns: finderMaxTurns,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -1930,8 +2201,16 @@ export async function runAesotericReview(
         });
 
         const completedFinderResults = [...cp.completedFinderResults, ...batchResults];
+        if (isStopped()) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+          return;
+        }
 
         if (cp.nextIndex < cp.finderLaunchSpecs.length) {
+          const finderMaxTurns = resolveFinderMaxTurns(
+            cp.triageCtx.reviewLevel,
+            task.input.explicitFinderMaxTurns,
+          );
           const batchEnd = Math.min(cp.nextIndex + task.input.finderConcurrency, cp.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             const activeTaskIds: TaskId<FinderTaskOutput>[] = [];
@@ -1944,7 +2223,7 @@ export async function runAesotericReview(
                   lens: spec.lens,
                   brief: spec.brief,
                   thinkingLevel: task.input.finderThinkingLevel,
-                  maxTurns: task.input.finderMaxTurns,
+                  maxTurns: finderMaxTurns,
                   waitForPrewarm: false,
                   prewarmFallbackMs: task.input.prewarmFallbackMs,
                   isPrewarmLeader: false,
@@ -1978,6 +2257,12 @@ export async function runAesotericReview(
         const finderResults = completedFinderResults;
         const allCandidates = finderResults.flatMap((r) => r.findings);
         const clusters = clusterCandidates(allCandidates);
+        partialState.findersDurationMs = findersDurationMs;
+        partialState.clusters = clusters;
+        emitProgress(
+          "finder",
+          `Stage 1 Finders finished in ${(findersDurationMs / 1000).toFixed(1)}s — ${allCandidates.length} raw candidate(s) clustered into ${clusters.length} cluster(s)`,
+        );
 
         if (clusters.length === 0) {
           const output: OrchestratorOutput = {
@@ -1998,7 +2283,11 @@ export async function runAesotericReview(
         }
 
         const verifierStartedAt = Date.now();
+        partialState.verifierStartedAt = verifierStartedAt;
         const batchSize = Math.min(task.input.verifierConcurrency, clusters.length);
+        const verifierBriefOpts = task.input.hasOperatorInstructions
+          ? { hasOperatorInstructions: true }
+          : undefined;
 
         await runtime.commit(async (tx) => {
           const activeTaskIds: TaskId<VerifyCandidateTaskOutput>[] = [];
@@ -2009,7 +2298,7 @@ export async function runAesotericReview(
               VerifyCandidateTask,
               {
                 cluster,
-                brief: buildCandidateVerifierPrompt(cluster, task.input.minConfidence),
+                brief: buildCandidateVerifierPrompt(cluster, task.input.minConfidence, verifierBriefOpts),
                 thinkingLevel: task.input.verifierThinkingLevel,
                 maxTurns: task.input.verifierMaxTurns,
                 requestId: `${task.input.reviewRunId}:verify:${cluster.clusterId}`,
@@ -2055,6 +2344,13 @@ export async function runAesotericReview(
         });
 
         const completedResults = [...cp.completedResults, ...batchResults];
+        if (isStopped()) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+          return;
+        }
+        const verifierBriefOpts = task.input.hasOperatorInstructions
+          ? { hasOperatorInstructions: true }
+          : undefined;
 
         if (cp.nextIndex < cp.clusters.length) {
           const batchEnd = Math.min(cp.nextIndex + task.input.verifierConcurrency, cp.clusters.length);
@@ -2067,7 +2363,7 @@ export async function runAesotericReview(
                 VerifyCandidateTask,
                 {
                   cluster,
-                  brief: buildCandidateVerifierPrompt(cluster, task.input.minConfidence),
+                  brief: buildCandidateVerifierPrompt(cluster, task.input.minConfidence, verifierBriefOpts),
                   thinkingLevel: task.input.verifierThinkingLevel,
                   maxTurns: task.input.verifierMaxTurns,
                   requestId: `${task.input.reviewRunId}:verify:${cluster.clusterId}`,
@@ -2099,6 +2395,7 @@ export async function runAesotericReview(
         }
 
         const verifierDurationMs = Date.now() - cp.verifierStartedAt;
+        partialState.verifierDurationMs = verifierDurationMs;
 
         // Check for contested high-signal drops eligible for Stage 2B Adversarial Tie-Breaker
         const contestedItems: Array<{ cluster: CandidateCluster; verifier1: VerificationSubmission }> = [];
@@ -2113,6 +2410,7 @@ export async function runAesotericReview(
             }
           }
         }
+        partialState.contestedItems = contestedItems;
 
         if (contestedItems.length === 0) {
           const output: OrchestratorOutput = {
@@ -2133,6 +2431,11 @@ export async function runAesotericReview(
         }
 
         const tieBreakerStartedAt = Date.now();
+        partialState.tieBreakerStartedAt = tieBreakerStartedAt;
+        emitProgress(
+          "tie_breaker",
+          `Stage 2B launching ${contestedItems.length} Tie-Breaker(s) on contested high-signal drop(s)`,
+        );
         const batchSize = Math.min(task.input.verifierConcurrency, contestedItems.length);
         await runtime.commit(async (tx) => {
           const activeTaskIds: TaskId<TieBreakerTaskOutput>[] = [];
@@ -2144,7 +2447,12 @@ export async function runAesotericReview(
               {
                 cluster: item.cluster,
                 verifier1: item.verifier1,
-                brief: buildTieBreakerPrompt(item.cluster, item.verifier1, task.input.minConfidence),
+                brief: buildTieBreakerPrompt(
+                  item.cluster,
+                  item.verifier1,
+                  task.input.minConfidence,
+                  verifierBriefOpts,
+                ),
                 thinkingLevel: task.input.verifierThinkingLevel,
                 maxTurns: task.input.verifierMaxTurns,
                 requestId: `${task.input.reviewRunId}:tie-breaker:${item.cluster.clusterId}`,
@@ -2193,6 +2501,13 @@ export async function runAesotericReview(
         });
 
         const completedTieBreakers = [...cp.completedTieBreakers, ...batchResults];
+        if (isStopped()) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+          return;
+        }
+        const verifierBriefOpts = task.input.hasOperatorInstructions
+          ? { hasOperatorInstructions: true }
+          : undefined;
 
         if (cp.nextIndex < cp.contestedItems.length) {
           const batchEnd = Math.min(cp.nextIndex + task.input.verifierConcurrency, cp.contestedItems.length);
@@ -2206,7 +2521,12 @@ export async function runAesotericReview(
                 {
                   cluster: item.cluster,
                   verifier1: item.verifier1,
-                  brief: buildTieBreakerPrompt(item.cluster, item.verifier1, task.input.minConfidence),
+                  brief: buildTieBreakerPrompt(
+                    item.cluster,
+                    item.verifier1,
+                    task.input.minConfidence,
+                    verifierBriefOpts,
+                  ),
                   thinkingLevel: task.input.verifierThinkingLevel,
                   maxTurns: task.input.verifierMaxTurns,
                   requestId: `${task.input.reviewRunId}:tie-breaker:${item.cluster.clusterId}`,
@@ -2241,6 +2561,7 @@ export async function runAesotericReview(
         }
 
         const tieBreakerDurationMs = Date.now() - cp.tieBreakerStartedAt;
+        partialState.tieBreakerDurationMs = tieBreakerDurationMs;
         const output: OrchestratorOutput = {
           ...cp.triageCtx,
           finderResults: cp.finderResults,
@@ -2287,9 +2608,14 @@ export async function runAesotericReview(
 
       const fallbackFinderSpecs = fallbackLenses.map((spec) => ({
         lens: spec.id,
-        brief: spec.prompt,
+        brief: hasOperatorInstructions
+          ? `${spec.prompt}\n\n${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}`
+          : spec.prompt,
       }));
-      const triageBrief = buildTriagePrompt(snapshot, requestedLevel, deterministicLevel, { diffInlined });
+      const triageBrief = buildTriagePrompt(snapshot, requestedLevel, deterministicLevel, {
+        diffInlined,
+        hasOperatorInstructions,
+      });
       const triageMaxTurns = diffInlined ? DEFAULT_MAX_TURNS_TRIAGE_INLINE : DEFAULT_MAX_TURNS_TRIAGE;
 
       const orchestratorId = await root.commit(
@@ -2301,6 +2627,8 @@ export async function runAesotericReview(
               enableMultiRollout,
               enableTieBreaker,
               requestedLevel,
+              smallDiff,
+              hasOperatorInstructions,
               fallbackLevel: deterministicLevel.level,
               fallbackLevelReason: deterministicLevel.reason,
               triageBrief,
@@ -2309,7 +2637,7 @@ export async function runAesotericReview(
               triageInlineOnly: diffInlined,
               fallbackFinderSpecs,
               finderThinkingLevel: finderThinking,
-              finderMaxTurns: maxTurnsFinder,
+              ...(explicitFinderMaxTurns !== undefined ? { explicitFinderMaxTurns } : {}),
               finderConcurrency,
               verifierThinkingLevel: verifierThinking,
               verifierMaxTurns: maxTurnsVerifier,
@@ -2324,18 +2652,22 @@ export async function runAesotericReview(
         context,
       );
 
-      let timedOut = false;
-      let externallyAborted = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        log(`Review exceeded hard timeout (${reviewTimeoutMs}ms) — aborting orchestrator task bottom-up`);
+        emitProgress(
+          "timeout",
+          `Review reached graceful soft-timeout (${(reviewTimeoutMs / 1000).toFixed(1)}s) — aborting pending turns and synthesizing partial findings`,
+        );
+        softTimeoutController.abort(
+          new Error(`Review reached graceful soft-timeout (${reviewTimeoutMs}ms)`),
+        );
         void harness.abortTask(orchestratorId, context).catch(() => {});
       }, reviewTimeoutMs);
       timer.unref?.();
 
       const onExternalAbort = () => {
         externallyAborted = true;
-        log(`External abort signal received — aborting orchestrator task bottom-up`);
+        emitProgress("abort", `External abort signal received — aborting orchestrator task bottom-up`);
         void harness.abortTask(orchestratorId, context).catch(() => {});
       };
       if (request.abortSignal) {
@@ -2356,6 +2688,9 @@ export async function runAesotericReview(
         }
       }
 
+      let orch: OrchestratorOutput;
+      let timedOutPartial = false;
+
       if (settled.state.outcome.status !== "completed") {
         if (externallyAborted || request.abortSignal?.aborted) {
           throw new ReviewAbortedError(
@@ -2364,14 +2699,110 @@ export async function runAesotericReview(
               : "Review aborted by cancellation signal",
           );
         }
-        throw new Error(
-          timedOut
-            ? `Review timed out after ${(reviewTimeoutMs / 1000).toFixed(0)}s`
-            : `Review orchestrator ended with status: ${settled.state.outcome.status}`,
-        );
-      }
+        if (!timedOut) {
+          throw new Error(`Review orchestrator ended with status: ${settled.state.outcome.status}`);
+        }
 
-      const orch = settled.state.outcome.result;
+        // Graceful soft-timeout: synthesize all partial Stage 0/1/2/2B progress into a valid fail-closed ReviewResult!
+        timedOutPartial = true;
+        const now = Date.now();
+        const timeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1000));
+        const timeoutMsg = `Aborted by graceful review timeout (${timeoutSec}s)`;
+
+        const synthesizedTriageResult: TriageTaskOutput | undefined = enableTriage
+          ? partialState.triageResult ?? {
+              ...(partialState.triageConversationId !== undefined
+                ? { conversationId: partialState.triageConversationId }
+                : {}),
+              durationMs: partialState.triageStartedAt ? now - partialState.triageStartedAt : 0,
+              status: "failed",
+              error: timeoutMsg,
+            }
+          : undefined;
+
+        const finderResults: FinderTaskOutput[] = [];
+        const seenLenses = new Set<FinderLensId>();
+        for (const lens of partialState.plannedFinderLenses) {
+          seenLenses.add(lens);
+          const completed = partialState.completedFinders.get(lens);
+          if (completed) {
+            finderResults.push(completed);
+          } else {
+            const convId = partialState.startedFinderConversations.get(lens);
+            finderResults.push({
+              lens,
+              ...(convId !== undefined ? { conversationId: convId } : {}),
+              findings: [],
+              durationMs: partialState.findersStartedAt ? now - partialState.findersStartedAt : 0,
+              status: "failed",
+              error: timeoutMsg,
+            });
+          }
+        }
+        for (const [lens, completed] of partialState.completedFinders.entries()) {
+          if (!seenLenses.has(lens)) {
+            finderResults.push(completed);
+          }
+        }
+
+        const clusters =
+          partialState.clusters.length > 0
+            ? partialState.clusters
+            : clusterCandidates(finderResults.flatMap((r) => r.findings));
+
+        const verifierResults: VerifyCandidateTaskOutput[] = clusters.map((cluster) => {
+          const completed = partialState.completedVerifiers.get(cluster.clusterId);
+          if (completed) return completed;
+          const convId = partialState.startedVerifierConversations.get(cluster.clusterId);
+          return {
+            cluster,
+            ...(convId !== undefined ? { conversationId: convId } : {}),
+            durationMs: partialState.verifierStartedAt ? now - partialState.verifierStartedAt : 0,
+            status: "failed",
+            error: timeoutMsg,
+          };
+        });
+
+        const tieBreakerResults: TieBreakerTaskOutput[] = partialState.contestedItems.map((item) => {
+          const completed = partialState.completedTieBreakers.get(item.cluster.clusterId);
+          if (completed) return completed;
+          const convId = partialState.startedTieBreakerConversations.get(item.cluster.clusterId);
+          return {
+            cluster: item.cluster,
+            ...(convId !== undefined ? { conversationId: convId } : {}),
+            durationMs: partialState.tieBreakerStartedAt ? now - partialState.tieBreakerStartedAt : 0,
+            status: "failed",
+            error: timeoutMsg,
+          };
+        });
+
+        orch = {
+          ...(synthesizedTriageResult ? { triageResult: synthesizedTriageResult } : {}),
+          triageStatus: partialState.triageStatus,
+          triageDurationMs:
+            partialState.triageDurationMs ||
+            (partialState.triageStartedAt ? now - partialState.triageStartedAt : 0),
+          ...(partialState.triageRationale ? { triageRationale: partialState.triageRationale } : {}),
+          reviewLevel: partialState.reviewLevel,
+          reviewLevelReason: `${partialState.reviewLevelReason} (partial: graceful timeout after ${timeoutSec}s)`,
+          specialistsCount: partialState.specialistsCount,
+          finderResults,
+          findersDurationMs:
+            partialState.findersDurationMs ||
+            (partialState.findersStartedAt ? now - partialState.findersStartedAt : 0),
+          clusters,
+          verifierResults,
+          verifierDurationMs:
+            partialState.verifierDurationMs ||
+            (partialState.verifierStartedAt ? now - partialState.verifierStartedAt : 0),
+          tieBreakerResults,
+          tieBreakerDurationMs:
+            partialState.tieBreakerDurationMs ||
+            (partialState.tieBreakerStartedAt ? now - partialState.tieBreakerStartedAt : 0),
+        };
+      } else {
+        orch = settled.state.outcome.result;
+      }
       const totalUsageState = await harness.usage(context);
       const totalUsage = summarizeUsageState(totalUsageState);
 
@@ -2579,15 +3010,24 @@ export async function runAesotericReview(
         });
       }
 
+      if (timedOutPartial) {
+        if (orch.triageResult?.status === "failed" && !incompleteAgents.includes("Triage (Stage 0)")) {
+          incompleteAgents.unshift("Triage (Stage 0)");
+        }
+        if (incompleteAgents.length === 0) {
+          incompleteAgents.push("Review Orchestrator (timeout)");
+        }
+      }
+
       const verifiedFindings = sortFindings(keptFindings);
       const severityCounts = countSeverities(verifiedFindings);
       const rawCandidates = orch.finderResults.flatMap((r) => r.findings);
 
-      // Fail-closed verdict: never emit "approve" when any Finder, Verifier, or Tie-Breaker failed!
+      // Fail-closed verdict: never emit "approve" when any Finder, Verifier, or Tie-Breaker failed (or on graceful timeout)!
       const verdict: "approve" | "request_changes" | "comment" =
         severityCounts.important > 0
           ? "request_changes"
-          : verifiedFindings.length > 0 || incompleteAgents.length > 0
+          : verifiedFindings.length > 0 || incompleteAgents.length > 0 || timedOutPartial
             ? "comment"
             : "approve";
 
@@ -2601,7 +3041,12 @@ export async function runAesotericReview(
           `Tie-breakers arbitrated ${tieBreakersRun} contested drop(s): ${tieBreakersOverturned} overturned, ${tieBreakersConfirmed} confirmed.`,
         );
       }
-      if (incompleteAgents.length > 0) {
+      if (timedOutPartial) {
+        const timeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1000));
+        summaryParts.push(
+          `⚠️ Partial Review (graceful timeout after ${timeoutSec}s): ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).`,
+        );
+      } else if (incompleteAgents.length > 0) {
         summaryParts.push(
           `⚠️ Partial Review: ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).`,
         );
@@ -2609,6 +3054,10 @@ export async function runAesotericReview(
       const summary = summaryParts.join(" ");
 
       const totalDurationMs = Date.now() - overallStart;
+      emitProgress(
+        "complete",
+        `Review finished in ${(totalDurationMs / 1000).toFixed(1)}s (verdict=${verdict}, findings=${verifiedFindings.length}, dropped=${dropped.length}, incomplete=${incompleteAgents.length})`,
+      );
       const telemetry = {
         modelId,
         baseUrl,

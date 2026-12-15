@@ -98,9 +98,13 @@ inputs:
     required: false
     default: ""
   max_turns:
-    description: "Maximum LLM turns for agent/tag mode."
+    description: "Optional maximum LLM turns override. Defaults to per-level Finder caps in review mode (quick: 8, standard: 14, deep: 20) and 40 in agent/tag mode."
     required: false
-    default: "40"
+    default: ""
+  timeout_minutes:
+    description: "Soft job timeout in minutes (1..120, default: 15). Triggers graceful wrap-up 90 seconds early so partial findings, reports, and PR comments complete before GitHub cancels the job."
+    required: false
+    default: "15"
   sarif_path:
     description: "Optional file path to write SARIF 2.1.0 report in review mode."
     required: false

@@ -215,6 +215,8 @@ function reviewUsage(): string {
     "  --title <text>               PR or review title",
     "  --body <text>                PR description text",
     "  --body-file <path>           Read PR description from a file",
+    "  --prompt <text>              Optional extra trusted operator review instructions",
+    "  --instructions <text>        Alias for --prompt (extra trusted operator review instructions)",
     `  --model <id>                 Model ID (default: ${DEFAULT_AESOTERIC_MODEL})`,
     `  --base-url <url>             API base URL (default: ${DEFAULT_AESOTERIC_BASE_URL})`,
     "  --level <mode>               auto|quick|standard|deep (default: auto)",
@@ -225,7 +227,7 @@ function reviewUsage(): string {
     `  --finder-concurrency <n>     Max concurrent Finders (default: ${DEFAULT_FINDER_CONCURRENCY})`,
     `  --verifier-concurrency <n>   Max concurrent Verifiers (default: ${DEFAULT_VERIFIER_CONCURRENCY})`,
     `  --max-tokens <n>             Max output tokens per turn (default: ${DEFAULT_MAX_TOKENS})`,
-    `  --max-turns-finder <n>       Max turns per Finder (default: ${DEFAULT_MAX_TURNS_FINDER})`,
+    `  --max-turns-finder <n>       Max turns per Finder (default: quick=8, standard=${DEFAULT_MAX_TURNS_FINDER}, deep=20)`,
     `  --max-turns-verifier <n>     Max turns per Verifier (default: ${DEFAULT_MAX_TURNS_VERIFIER})`,
     `  --inline-diff-max-chars <n>  Diff inline threshold (default: ${DEFAULT_INLINE_DIFF_MAX_CHARS})`,
     `  --per-turn-timeout-ms <ms>   Per-turn timeout ms (default: ${DEFAULT_PER_TURN_TIMEOUT_MS})`,
@@ -327,6 +329,8 @@ async function runReviewCommand(
       title: { type: "string" },
       body: { type: "string" },
       "body-file": { type: "string" },
+      prompt: { type: "string" },
+      instructions: { type: "string" },
       model: { type: "string" },
       "base-url": { type: "string" },
       level: { type: "string" },
@@ -413,6 +417,8 @@ async function runReviewCommand(
   const prBody = values["body-file"]
     ? fs.readFileSync(path.resolve(values["body-file"]), "utf8")
     : (values.body ?? "");
+  const extraInstructions =
+    [values.prompt?.trim(), values.instructions?.trim()].filter(Boolean).join("\n\n") || undefined;
 
   // Build ContextSource
   const source =
@@ -472,7 +478,7 @@ async function runReviewCommand(
       const inlineMax =
         parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 }) ??
         DEFAULT_INLINE_DIFF_MAX_CHARS;
-      const sys = buildTrustedSystemPrompt(snap.prSnapshot);
+      const sys = buildTrustedSystemPrompt(snap.prSnapshot, extraInstructions);
       const user = buildSharedUserPrPrefix(snap.prSnapshot, inlineMax);
       out(`=== SYSTEM PROMPT ===\n${sys}\n\n=== SHARED USER SNAPSHOT ===\n${user}\n`);
       return EXIT_OK;
@@ -510,6 +516,7 @@ async function runReviewCommand(
       scope: LOCAL_TENANT_SCOPE,
       sessionId,
       ephemeral: values.ephemeral ?? false,
+      ...(extraInstructions ? { extraInstructions } : {}),
       apiKey: effective.apiKey,
       modelId: effective.model,
       baseUrl: effective.baseUrl,

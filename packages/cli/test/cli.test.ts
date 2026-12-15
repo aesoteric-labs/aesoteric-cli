@@ -229,11 +229,24 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
     try {
       let promptOut = "";
       const code = await runCli(
-        ["review", "--repo", repo.repoPath, "--base", repo.baseSha, "--head", repo.headSha, "--prompt-only"],
+        [
+          "review",
+          "--repo",
+          repo.repoPath,
+          "--base",
+          repo.baseSha,
+          "--head",
+          repo.headSha,
+          "--prompt",
+          "Focus on arithmetic precision",
+          "--prompt-only",
+        ],
         { io: { stdout: (s) => (promptOut += s), stderr: () => {} } },
       );
       assert.equal(code, EXIT_OK);
       assert.match(promptOut, /=== SYSTEM PROMPT ===/);
+      assert.match(promptOut, /<operator_instructions source="operator">/);
+      assert.match(promptOut, /Focus on arithmetic precision/);
       assert.match(promptOut, /=== SHARED USER SNAPSHOT ===/);
       assert.match(promptOut, /src\/calc\.ts/);
 
