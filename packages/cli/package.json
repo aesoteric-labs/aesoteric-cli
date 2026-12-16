@@ -1,6 +1,6 @@
 {
   "name": "@aesoteric/cli",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Local developer CLI for Aesoteric multi-agent code review, Ultrareview, agent automation, and Daybreak security",
   "type": "module",
   "license": "MIT",
@@ -31,6 +31,6 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@aesoteric/core": "1.0.2"
+    "@aesoteric/core": "1.0.3"
   }
 }

@@ -15,7 +15,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { assertSafeGitRef, escapeUntrustedTag, runReadOnlyGit } from "../context/snapshot.js";
-import { DEFAULT_SOFT_WRAP_UP_AFTER_TURNS } from "../runtime/models.js";
+import {
+  DEFAULT_SOFT_WRAP_UP_AFTER_TURNS,
+  DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS,
+} from "../runtime/models.js";
 import type {
   DroppedCandidate,
   PipelineFinding as Finding,
@@ -562,6 +565,10 @@ export function formatFinderSoftWrapUpNote(completedTurns: number): string {
   return `[Review Pacing] You have completed ${completedTurns} investigation turns. Finish verifying your active hypotheses on the PR's changed code and call submit_findings as soon as you are ready; avoid drifting into unrelated modules.`;
 }
 
+export function formatVerifierSoftWrapUpNote(completedTurns: number): string {
+  return `[Review Pacing] You have completed ${completedTurns} verification turns. Call submit_verification immediately with your keep/drop decision, calibrated confidence (0-100), and code-backed reason — avoid drifting into unrelated modules.`;
+}
+
 export interface ReviewExtensionBundle {
   extension: Extension;
   triageSubmissions: Map<ConversationId, TriageSubmission>;
@@ -601,6 +608,7 @@ export function createReviewExtension(params: {
   sharedSystemPrompt: string;
   githubContext?: GitHubContextProvider;
   softWrapUpAfterTurns?: number;
+  verifierSoftWrapUpAfterTurns?: number;
   onTurnProgress?: (info: ReviewTurnProgressInfo) => void;
 }): ReviewExtensionBundle {
   const repoRealPath = fs.realpathSync(params.repoPath);
@@ -610,6 +618,10 @@ export function createReviewExtension(params: {
     params.softWrapUpAfterTurns !== undefined
       ? Math.max(0, Math.floor(params.softWrapUpAfterTurns))
       : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS;
+  const verifierSoftWrapUpAfterTurns =
+    params.verifierSoftWrapUpAfterTurns !== undefined
+      ? Math.max(0, Math.floor(params.verifierSoftWrapUpAfterTurns))
+      : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS;
   const triageSubmissions = new Map<ConversationId, TriageSubmission>();
   const submissions = new Map<ConversationId, SubmissionPayload>();
   const verifications = new Map<ConversationId, VerificationSubmission>();
@@ -1381,9 +1393,8 @@ export function createReviewExtension(params: {
     afterTool: async (call, result, api, context) => {
       const isFinder = finderConversations.has(api.conversationId);
       const isTriage = triageConversations.has(api.conversationId);
-      const isVerifier =
-        candidateVerifierFallbacks.has(api.conversationId) ||
-        verifierCandidateCounts.has(api.conversationId);
+      const isCandidateVerifier = candidateVerifierFallbacks.has(api.conversationId);
+      const isVerifier = isCandidateVerifier || verifierCandidateCounts.has(api.conversationId);
       const role: ReviewTurnProgressInfo["role"] | undefined = isFinder
         ? "finder"
         : isTriage
@@ -1394,12 +1405,19 @@ export function createReviewExtension(params: {
 
       const isSubmitOnly = submitOnlyConversations.has(api.conversationId);
       const isTerminating = Boolean(result.control?.terminate);
-      const needsWrapUpCheck =
+      const needsFinderWrapUpCheck =
         softWrapUpAfterTurns > 0 &&
         isFinder &&
         !isSubmitOnly &&
         call.name !== "submit_findings" &&
         !isTerminating;
+      const needsVerifierWrapUpCheck =
+        verifierSoftWrapUpAfterTurns > 0 &&
+        isCandidateVerifier &&
+        !isSubmitOnly &&
+        call.name !== "submit_verification" &&
+        !isTerminating;
+      const needsWrapUpCheck = needsFinderWrapUpCheck || needsVerifierWrapUpCheck;
       const needsProgressCallback = Boolean(params.onTurnProgress && role);
 
       if (!needsWrapUpCheck && !needsProgressCallback) return undefined;
@@ -1412,7 +1430,11 @@ export function createReviewExtension(params: {
       const lastSlot = live?.tools?.[live.tools.length - 1];
       if (lastSlot && lastSlot.callId !== call.id) return undefined;
 
-      const softWrapUpTriggered = needsWrapUpCheck && completedTurns >= softWrapUpAfterTurns;
+      const finderSoftWrapUpTriggered =
+        needsFinderWrapUpCheck && completedTurns >= softWrapUpAfterTurns;
+      const verifierSoftWrapUpTriggered =
+        needsVerifierWrapUpCheck && completedTurns >= verifierSoftWrapUpAfterTurns;
+      const softWrapUpTriggered = finderSoftWrapUpTriggered || verifierSoftWrapUpTriggered;
 
       if (needsProgressCallback && role) {
         try {
@@ -1431,6 +1453,10 @@ export function createReviewExtension(params: {
 
       if (!softWrapUpTriggered) return undefined;
 
+      const pacingMessage = finderSoftWrapUpTriggered
+        ? formatFinderSoftWrapUpNote(completedTurns)
+        : formatVerifierSoftWrapUpNote(completedTurns);
+
       return {
         ...result,
         diagnostics: [
@@ -1438,7 +1464,7 @@ export function createReviewExtension(params: {
           {
             severity: "info" as const,
             code: "review_pacing",
-            message: formatFinderSoftWrapUpNote(completedTurns),
+            message: pacingMessage,
           },
         ],
       };

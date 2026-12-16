@@ -82,7 +82,7 @@ import {
 } from "./threat-model.js";
 
 export const DEFAULT_SCAN_HUNTER_CONCURRENCY = DEFAULT_FINDER_CONCURRENCY; // 3
-export const DEFAULT_SCAN_VERIFIER_CONCURRENCY = DEFAULT_VERIFIER_CONCURRENCY; // 3
+export const DEFAULT_SCAN_VERIFIER_CONCURRENCY = DEFAULT_VERIFIER_CONCURRENCY; // 4
 export const DEFAULT_SCAN_MAX_TURNS_HUNTER = 500;
 export const DEFAULT_SCAN_MAX_TURNS_VERIFIER = 500;
 export const DEFAULT_SCAN_SOFT_WRAP_UP_TURN = 8;
@@ -117,7 +117,7 @@ export interface RepoScanRequest {
   subsystems?: string[];
   /** Stage 1 Hunter concurrency (default 3). */
   hunterConcurrency?: number;
-  /** Stage 2 Verifier / Tie-Breaker concurrency (default 3). */
+  /** Stage 2 Verifier / Tie-Breaker concurrency (default 4). */
   verifierConcurrency?: number;
   /** Minimum verifier confidence to keep findings (default 80). */
   minConfidence?: number;

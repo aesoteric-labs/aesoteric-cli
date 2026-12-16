@@ -62,11 +62,12 @@ export const DEFAULT_MAX_TURNS_FINDER_BY_LEVEL: Readonly<Record<ResolvedReviewLe
   standard: 7,
   deep: 9,
 };
-export const DEFAULT_MAX_TURNS_VERIFIER = 6;
+export const DEFAULT_MAX_TURNS_VERIFIER = 3;
 export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 4;
+export const DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 2;
 export const DEFAULT_MIN_CONFIDENCE = 80;
 export const DEFAULT_FINDER_CONCURRENCY = 3;
-export const DEFAULT_VERIFIER_CONCURRENCY = 3;
+export const DEFAULT_VERIFIER_CONCURRENCY = 4;
 
 export function resolveFinderMaxTurns(
   level: ResolvedReviewLevel,
