@@ -22,6 +22,7 @@ import {
   DEFAULT_PER_TURN_TIMEOUT_MS,
   DEFAULT_REVIEW_TIMEOUT_MS,
   DEFAULT_STREAM_TIMEOUT_MS,
+  DEFAULT_SUBMIT_ONLY_MAX_TOKENS,
   DEFAULT_TEMPERATURE,
   DEFAULT_THREAT_MODEL,
   DEFAULT_TOP_P,
@@ -41,6 +42,9 @@ import {
   SMALL_DIFF_MAX_FILES,
   SMALL_DIFF_MAX_LINES,
   SMALL_DIFF_MAX_TOTAL_FINDERS,
+  STAGE1_HARD_CUTOFF_BUDGET_FRACTION,
+  STAGE1_WRAP_UP_BUDGET_FRACTION,
+  STAGE2_WRAP_UP_BUDGET_FRACTION,
   SubmitFindingsParams,
   SubmitTriageParams,
   SubmitVerificationParams,
@@ -2903,12 +2907,13 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       assert.match(expectedErr, /empty findings array/);
       assert.equal(
         formatSubmitOnlyExplorationError("submit_triage"),
-        "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).",
+        "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).",
       );
       assert.equal(
         formatSubmitOnlyExplorationError("submit_verification"),
-        "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.",
+        "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_verification` immediately with concise, high-signal findings (keep/drop decision, confidence 0-100, and code-backed reason).",
       );
+      assert.match(expectedErr, /Keep reasoning brief \(a few sentences\)/);
       for (const tc of explorationCalls) {
         const tool = bundle.extension.tools!.find((t) => t.name === tc.name);
         assert.ok(tool, `Expected tool ${tc.name} in extension`);
@@ -4098,6 +4103,483 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       assert.match(tbStats?.error ?? "", /Skipped: Stage 2 wrap-up budget reached before launch/);
     } finally {
       for (const t of pendingTimers) clearTimeout(t);
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("rebalances Stage 1 wrap-up to 40% and hard-aborts straggler Finders at 65% via per-Finder AbortController, advancing completed Finders' candidates immediately to Stage 2", async () => {
+    assert.equal(STAGE1_WRAP_UP_BUDGET_FRACTION, 0.4);
+    assert.equal(STAGE1_HARD_CUTOFF_BUDGET_FRACTION, 0.65);
+    assert.equal(STAGE2_WRAP_UP_BUDGET_FRACTION, 0.75);
+
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    let stragglerTurn = 0;
+    let stragglerSubmitOnlyTurnMaxTokens: number | undefined;
+    let stragglerTurn1Effort: unknown;
+    let stragglerTurn3Effort: unknown;
+    let stragglerStreamClosed = false;
+    let verifierRan = false;
+    let wrapUpFired = false;
+    let wrapUpAtMs: number | undefined;
+    let cutoffAtMs: number | undefined;
+    let releaseStragglerTurn2: (() => void) | undefined;
+    const logLines: string[] = [];
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+    const openResponses = new Set<http.ServerResponse>();
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        // Finder 1 (correctness-scope): completes immediately with 1 important candidate
+        if (brief.includes("Lens 1 — Correctness")) {
+          writeSseToolCallResponse(res, "call_fast_finder", "submit_findings", {
+            findings: [
+              makeFinding({
+                path: "app.py",
+                start_line: 2,
+                end_line: 2,
+                severity: "important",
+                title: "Inverted arithmetic operator in calc()",
+              }),
+            ],
+          });
+          return;
+        }
+
+        // Finder 2 (security_auditor): explores until 40% wrap-up, hits submit-only guard, then hangs mid-stream until 65% hard cutoff!
+        if (brief.includes("Lens 3 — Daybreak Attack-Path Security Auditor")) {
+          stragglerTurn += 1;
+          if (stragglerTurn === 1) {
+            stragglerTurn1Effort = parsed.reasoning_effort;
+            writeSseToolCallResponse(res, "call_straggler_t1", "read_file", { path: "app.py" });
+            return;
+          }
+          if (stragglerTurn === 2) {
+            let sent = false;
+            const sendBlockedRead = () => {
+              if (sent || res.writableEnded) return;
+              sent = true;
+              writeSseToolCallResponse(res, "call_straggler_t2", "read_file", { path: "app.py" });
+            };
+            if (wrapUpFired) {
+              sendBlockedRead();
+            } else {
+              releaseStragglerTurn2 = sendBlockedRead;
+              const fallback = setTimeout(sendBlockedRead, 2500);
+              fallback.unref?.();
+              pendingTimers.push(fallback);
+            }
+            return;
+          }
+          // Turn 3 (submit-only turn): verify max_tokens cap is active without changing reasoning_effort,
+          // then start streaming and hang indefinitely until 65% Stage 1 hard cutoff aborts THIS Finder ONLY!
+          stragglerSubmitOnlyTurnMaxTokens = parsed.max_tokens as number | undefined;
+          stragglerTurn3Effort = parsed.reasoning_effort;
+          res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+          res.write(
+            `data: ${JSON.stringify({
+              id: "cmpl-straggler-hang",
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: "test-model",
+              choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "Still thinking..." }, finish_reason: null }],
+            })}\n\n`,
+          );
+          openResponses.add(res);
+          req.on("close", () => {
+            stragglerStreamClosed = true;
+            openResponses.delete(res);
+            if (!res.writableEnded) res.end();
+          });
+          return;
+        }
+
+        // Stage 2 Verifier: must run IMMEDIATELY after 65% Stage 1 cutoff and verify Finder 1's candidate cleanly!
+        verifierRan = true;
+        writeSseToolCallResponse(res, "call_v_after_cutoff", "submit_verification", {
+          decision: "keep",
+          confidence: 96,
+          reason: "Verified calc() operator inversion in app.py:2.",
+          finding: makeFinding({
+            path: "app.py",
+            start_line: 2,
+            end_line: 2,
+            severity: "important",
+            title: "Inverted arithmetic operator in calc()",
+          }),
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const startMs = Date.now();
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Stage 1 40% wrap-up + 65% hard straggler cutoff test",
+        prBody: "Small 1-file diff -> 2 parallel Finders where 1 completes and 1 hangs in submit-only turn",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        level: "standard",
+        enableTriage: false,
+        effort: "medium",
+        finderConcurrency: 2,
+        staggerMs: 0,
+        reviewTimeoutMs: 3000,
+        onLog: (line) => {
+          logLines.push(line);
+          if (line.includes("Stage 1 wrap-up budget reached")) {
+            wrapUpFired = true;
+            wrapUpAtMs = Date.now() - startMs;
+            releaseStragglerTurn2?.();
+          }
+          if (line.includes("Stage 1 budget cutoff")) {
+            cutoffAtMs = Date.now() - startMs;
+          }
+        },
+      });
+
+      assert.ok(wrapUpAtMs !== undefined, "Expected 40% Stage 1 wrap-up timer to fire");
+      assert.ok(cutoffAtMs !== undefined, "Expected 65% Stage 1 hard straggler cutoff timer to fire");
+      assert.ok(wrapUpAtMs < cutoffAtMs, `Expected 40% wrap-up (${wrapUpAtMs}ms) before 65% cutoff (${cutoffAtMs}ms)`);
+      assert.equal(stragglerStreamClosed, true, "Straggler Finder's in-flight stream must be aborted at 65% cutoff");
+      assert.equal(
+        stragglerSubmitOnlyTurnMaxTokens,
+        DEFAULT_SUBMIT_ONLY_MAX_TOKENS,
+        "Submit-only turn must receive max_tokens cap",
+      );
+      assert.equal(
+        stragglerTurn3Effort,
+        stragglerTurn1Effort,
+        "Submit-only turn must NOT change reasoning_effort / thinkingLevel",
+      );
+      assert.equal(verifierRan, true, "Stage 2 Verifier must advance immediately after 65% Stage 1 cutoff");
+      assert.equal(result.findings.length, 1, "Completed Finder's candidate must be verified and preserved");
+      assert.equal(result.verdict, "request_changes");
+      assert.match(result.summary, /Partial Review/, "Aborted straggler Finder must be fail-closed (Partial Review)");
+      assert.doesNotMatch(
+        result.summary,
+        /graceful timeout/,
+        "Stage 1 hard cutoff must NOT trigger global graceful review timeout",
+      );
+      assert.deepEqual(
+        result.telemetry.incompleteAgents,
+        ["Finder (security_auditor)"],
+        `Only the straggler Finder must be marked incomplete, got: ${result.telemetry.incompleteAgents.join(", ")}`,
+      );
+      const fastFinderStats = result.telemetry.agents.find((a) => a.name === "Finder (correctness-scope)");
+      const stragglerStats = result.telemetry.agents.find((a) => a.name === "Finder (security_auditor)");
+      const verifierStats = result.telemetry.agents.find((a) => a.name.startsWith("Verifier (#1"));
+      assert.equal(fastFinderStats?.status, "completed");
+      assert.equal(verifierStats?.status, "completed");
+      assert.equal(stragglerStats?.status, "failed");
+      assert.match(
+        stragglerStats?.error ?? "",
+        /^Aborted by Stage 1 budget cutoff \(\d+s\) to preserve Stage 2 verification$/,
+        `Expected clean Stage 1 cutoff message, got: ${stragglerStats?.error}`,
+      );
+      assert.doesNotMatch(
+        stragglerStats?.error ?? "",
+        /model_error/,
+        "Stage 1 hard cutoff must never surface as reason=model_error",
+      );
+    } finally {
+      for (const t of pendingTimers) clearTimeout(t);
+      for (const r of openResponses) {
+        if (!r.writableEnded) r.end();
+      }
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("caps max_tokens on submit-only turns without changing thinkingLevel or KV-cached prompt prefix (and clamps to maxTokensPerTurn)", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    interface CapturedTurn {
+      stage: "finder" | "verifier";
+      turn: number;
+      maxTokens: number | undefined;
+      reasoningEffort: unknown;
+      systemPrompt: string;
+      sharedPrefix: string;
+      toolsJson: string;
+      lastUserContent: string;
+    }
+
+    const runWireCheck = async (opts: { maxTokensPerTurn?: number; submitOnlyMaxTokens?: number }) => {
+      const captured: CapturedTurn[] = [];
+      let finderTurn = 0;
+      let verifierTurn = 0;
+
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          const messages = parsed.messages as Array<{ role: string; content?: string }>;
+          const brief = messages[2]?.content ?? "";
+          const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+          const isFinder = brief.includes("Unified Quick Reviewer");
+
+          if (isFinder) {
+            finderTurn += 1;
+            captured.push({
+              stage: "finder",
+              turn: finderTurn,
+              maxTokens: parsed.max_tokens as number | undefined,
+              reasoningEffort: parsed.reasoning_effort,
+              systemPrompt: messages[0]?.content ?? "",
+              sharedPrefix: messages[1]?.content ?? "",
+              toolsJson: JSON.stringify(parsed.tools ?? []),
+              lastUserContent: lastUser,
+            });
+            if (finderTurn === 1) {
+              // Hit maxTurnsFinder=1 -> triggers submit-only nudge on Turn 2
+              writeSseToolCallResponse(res, "call_f_cap_t1", "read_file", { path: "app.py" });
+              return;
+            }
+            writeSseToolCallResponse(res, "call_f_cap_submit", "submit_findings", {
+              findings: [makeFinding({ path: "app.py", start_line: 2, end_line: 2, severity: "important" })],
+            });
+            return;
+          }
+
+          verifierTurn += 1;
+          captured.push({
+            stage: "verifier",
+            turn: verifierTurn,
+            maxTokens: parsed.max_tokens as number | undefined,
+            reasoningEffort: parsed.reasoning_effort,
+            systemPrompt: messages[0]?.content ?? "",
+            sharedPrefix: messages[1]?.content ?? "",
+            toolsJson: JSON.stringify(parsed.tools ?? []),
+            lastUserContent: lastUser,
+          });
+          if (verifierTurn === 1) {
+            // Hit maxTurnsVerifier=1 -> triggers submit-only nudge on Turn 2
+            writeSseToolCallResponse(res, "call_v_cap_t1", "read_file", { path: "app.py" });
+            return;
+          }
+          writeSseToolCallResponse(res, "call_v_cap_submit", "submit_verification", {
+            decision: "keep",
+            confidence: 95,
+            reason: "Confirmed regression in app.py:2.",
+            finding: makeFinding({ path: "app.py", start_line: 2, end_line: 2, severity: "important" }),
+          });
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+
+      try {
+        const res = await runAesotericReview({
+          repoPath: repo.dir,
+          baseSha: repo.baseSha,
+          headSha: repo.headSha,
+          prTitle: "Submit-only max_tokens cap test",
+          prBody: "Verifies max_tokens cap on submit-only turns without altering thinkingLevel or KV prefix",
+          apiKey: "test-key",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          level: "quick",
+          enableTriage: false,
+          effort: "medium",
+          maxTurnsFinder: 1,
+          maxTurnsVerifier: 1,
+          staggerMs: 0,
+          ...opts,
+        });
+        assert.equal(res.findings.length, 1);
+        return captured;
+      } finally {
+        server.close();
+      }
+    };
+
+    try {
+      // 1. Default maxTokensPerTurn (131072) -> submit-only turns capped to DEFAULT_SUBMIT_ONLY_MAX_TOKENS (8192)
+      const defaultTurns = await runWireCheck({});
+      const f1 = defaultTurns.find((t) => t.stage === "finder" && t.turn === 1)!;
+      const f2 = defaultTurns.find((t) => t.stage === "finder" && t.turn === 2)!;
+      const v1 = defaultTurns.find((t) => t.stage === "verifier" && t.turn === 1)!;
+      const v2 = defaultTurns.find((t) => t.stage === "verifier" && t.turn === 2)!;
+
+      assert.equal(f1.maxTokens, DEFAULT_MAX_TOKENS);
+      assert.equal(f2.maxTokens, DEFAULT_SUBMIT_ONLY_MAX_TOKENS);
+      assert.equal(v1.maxTokens, DEFAULT_MAX_TOKENS);
+      assert.equal(v2.maxTokens, DEFAULT_SUBMIT_ONLY_MAX_TOKENS);
+
+      // reasoning_effort (token-0 thinkingLevel) + system prompt + shared user prefix + tools MUST stay 100% byte-identical!
+      for (const t of [f1, f2, v1, v2]) {
+        assert.equal(t.reasoningEffort, "medium", `Expected unchanged reasoning_effort='medium' on ${t.stage} turn ${t.turn}`);
+        assert.equal(t.systemPrompt, f1.systemPrompt, `System prompt changed on ${t.stage} turn ${t.turn}`);
+        assert.equal(t.sharedPrefix, f1.sharedPrefix, `Shared PR prefix changed on ${t.stage} turn ${t.turn}`);
+        assert.equal(t.toolsJson, f1.toolsJson, `Tools schema changed on ${t.stage} turn ${t.turn}`);
+      }
+      assert.match(f2.lastUserContent, /Keep reasoning brief \(a few sentences\)/);
+      assert.match(v2.lastUserContent, /Keep reasoning brief \(a few sentences\)/);
+
+      // 2. When caller passes a lower maxTokensPerTurn (2048 < 8192), submit-only cap must clamp to 2048 (never raise it)
+      const clampedTurns = await runWireCheck({ maxTokensPerTurn: 2048 });
+      const cf1 = clampedTurns.find((t) => t.stage === "finder" && t.turn === 1)!;
+      const cf2 = clampedTurns.find((t) => t.stage === "finder" && t.turn === 2)!;
+      assert.equal(cf1.maxTokens, 2048);
+      assert.equal(cf2.maxTokens, 2048);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("labels mid-stream soft-timeout aborts as 'Aborted by graceful review timeout' instead of reason=model_error", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "a.py"), "def a():\n    return 1\n");
+      fs.writeFileSync(path.join(dir, "b.py"), "def b():\n    return 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "a.py"), "def a():\n    return 0\n");
+      fs.writeFileSync(path.join(dir, "b.py"), "def b():\n    return 0\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    const logLines: string[] = [];
+    const openResponses = new Set<http.ServerResponse>();
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        if (brief.includes("Unified Quick Reviewer")) {
+          writeSseToolCallResponse(res, "call_f_soft_label", "submit_findings", {
+            findings: [
+              makeFinding({ path: "a.py", start_line: 2, end_line: 2, severity: "important", title: "Bug in a.py" }),
+              makeFinding({ path: "b.py", start_line: 2, end_line: 2, severity: "important", title: "Bug in b.py" }),
+            ],
+          });
+          return;
+        }
+
+        if (brief.includes("Cluster #1")) {
+          writeSseToolCallResponse(res, "call_v1_soft_label", "submit_verification", {
+            decision: "keep",
+            confidence: 95,
+            reason: "Verified regression in a.py:2.",
+            finding: makeFinding({ path: "a.py", start_line: 2, end_line: 2, severity: "important", title: "Bug in a.py" }),
+          });
+          return;
+        }
+
+        // Cluster #2 actively emits partial SSE reasoning chunks and then stalls mid-stream until reviewTimeoutMs fires!
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        res.write(
+          `data: ${JSON.stringify({
+            id: "cmpl-v2-midstream",
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: "test-model",
+            choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "Inspecting b.py..." }, finish_reason: null }],
+          })}\n\n`,
+        );
+        openResponses.add(res);
+        req.on("close", () => {
+          openResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Mid-stream soft-timeout abort labeling test",
+        prBody: "Verifies mid-stream aborted Verifier reports graceful timeout instead of reason=model_error",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        level: "quick",
+        enableTriage: false,
+        staggerMs: 0,
+        reviewTimeoutMs: 1200,
+        onLog: (line) => logLines.push(line),
+      });
+
+      assert.equal(result.verdict, "request_changes");
+      assert.equal(result.findings.length, 1);
+      assert.match(result.summary, /Partial Review \(graceful timeout after 1s\)/);
+      const v2Stats = result.telemetry.agents.find((a) => a.name.includes("Verifier (#2"));
+      assert.ok(v2Stats, "Expected Verifier #2 in telemetry.agents");
+      assert.equal(v2Stats.status, "failed");
+      assert.equal(
+        v2Stats.error,
+        "Aborted by graceful review timeout (1s)",
+        `Expected graceful review timeout error, got: ${v2Stats.error}`,
+      );
+      assert.ok(
+        result.telemetry.errors.some((e) => e.includes("Verifier (#2") && e.includes("Aborted by graceful review timeout (1s)")),
+        `Expected graceful timeout in telemetry.errors, got: ${result.telemetry.errors.join(" | ")}`,
+      );
+      assert.equal(
+        result.telemetry.errors.some((e) => e.includes("model_error")),
+        false,
+        `Must NEVER surface reason=model_error on graceful soft-timeout abort, got: ${result.telemetry.errors.join(" | ")}`,
+      );
+      assert.equal(
+        logLines.some((l) => l.includes("model_error")),
+        false,
+        `Progress logs must NEVER report reason=model_error on graceful soft-timeout abort, got:\n${logLines.join("\n")}`,
+      );
+    } finally {
+      for (const r of openResponses) {
+        if (!r.writableEnded) r.end();
+      }
       server.close();
       repo.cleanup();
     }

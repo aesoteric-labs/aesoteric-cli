@@ -33,6 +33,8 @@ export interface ReviewRequest {
   maxTurnsFinder?: number;
   maxTurnsVerifier?: number;
   maxTokensPerTurn?: number;
+  /** Optional max output tokens cap for submit-only turns (default 8192; applied without changing thinkingLevel). */
+  submitOnlyMaxTokens?: number;
   temperature?: number;
   topP?: number;
   streamTimeoutMs?: number;
@@ -73,6 +75,7 @@ export interface ReviewResult {
 
 import {
   AssistantEntry,
+  ProviderDoc,
   UserEntry,
   configure,
   defineExtension,
@@ -102,6 +105,7 @@ import {
   DEFAULT_REVIEW_TIMEOUT_MS,
   DEFAULT_SOFT_WRAP_UP_AFTER_TURNS,
   DEFAULT_STREAM_TIMEOUT_MS,
+  DEFAULT_SUBMIT_ONLY_MAX_TOKENS,
   DEFAULT_TEMPERATURE,
   DEFAULT_TOP_P,
   DEFAULT_VERIFIER_CONCURRENCY,
@@ -119,6 +123,7 @@ import {
   resolveConfinedPath,
   validateSecurityAttackPaths,
   validateTriageSubmission,
+  type ReviewTerminalToolName,
 } from "../../core/tools/readonly.js";
 import type {
   AgentRunStats,
@@ -143,6 +148,9 @@ export const DEFAULT_MAX_TOTAL_FINDERS = 5;
 export const SMALL_DIFF_MAX_FILES = 2;
 export const SMALL_DIFF_MAX_LINES = 150;
 export const SMALL_DIFF_MAX_TOTAL_FINDERS = 2;
+export const STAGE1_WRAP_UP_BUDGET_FRACTION = 0.4;
+export const STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.65;
+export const STAGE2_WRAP_UP_BUDGET_FRACTION = 0.75;
 
 export function isSmallDiffPr(
   snapshot: Pick<PrSnapshot, "changedFiles" | "nonLockfileChangedLines">,
@@ -1476,6 +1484,7 @@ interface DurableConversationRuntime {
         submit: (draft: { type: "input"; content: string; requestId: string }, ctx: never) => Promise<{
           wait: (ctx: never) => Promise<{ status: string; answer?: string; reason?: string }>;
         }>;
+        abort: (ctx: never) => Promise<void>;
       }
     | undefined
   >;
@@ -1518,9 +1527,14 @@ async function runAgentConversation<TResult>(params: {
   toolName: "submit_triage" | "submit_findings" | "submit_verification";
   getResult: (conversationId: ConversationId) => TResult | undefined;
   parseFallback: (answerText: string) => TResult | undefined;
-  onConversationReady?: (conversationId: ConversationId) => void;
+  onConversationReady?: (
+    conversationId: ConversationId,
+    sessionId: string,
+    abortConversation: () => Promise<void>,
+  ) => void;
   onEnterSubmitOnly?: (conversationId: ConversationId) => void;
   shouldAbortNudge?: () => boolean;
+  getAbortReason?: () => string | undefined;
   context: never;
 }): Promise<{
   conversationId?: ConversationId;
@@ -1529,10 +1543,12 @@ async function runAgentConversation<TResult>(params: {
   error?: string;
 }> {
   let convId: ConversationId | undefined;
+  let sessionId = "";
 
   await params.runtime.commit(async (tx: {
     scanConversations: (q: { ownerTaskId: TaskId }, limit: number) => Promise<{ items: { id: ConversationId }[] }>;
     createConversation: (opts: { ownership: { kind: "task"; taskId: TaskId } }) => Promise<{ id: ConversationId }>;
+    doc: (token: typeof ProviderDoc, conversationId: ConversationId) => Promise<{ sessionId: string }>;
     appendEntry: (
       token: typeof UserEntry,
       conversationId: ConversationId,
@@ -1542,6 +1558,7 @@ async function runAgentConversation<TResult>(params: {
     const existing = (await tx.scanConversations({ ownerTaskId: params.taskId }, 1)).items[0];
     if (existing) {
       convId = existing.id;
+      sessionId = (await tx.doc(ProviderDoc, existing.id)).sessionId;
       return undefined;
     }
     const created = await tx.createConversation({
@@ -1551,6 +1568,7 @@ async function runAgentConversation<TResult>(params: {
       thinkingLevel: params.thinkingLevel,
       maxTurns: params.maxTurns,
     });
+    sessionId = (await tx.doc(ProviderDoc, created.id)).sessionId;
     // Seed the byte-identical shared PR snapshot as messages[1] (`role: "user"`) BEFORE
     // submitting the per-agent brief as messages[2] (`role: "user"`), so server-side KV
     // prefix caches hit across `[system, tools, user[0]=sharedUserPrPrefix]` for all stages!
@@ -1565,22 +1583,45 @@ async function runAgentConversation<TResult>(params: {
     return { status: "failed", error: "Failed to create agent conversation" };
   }
 
-  params.onConversationReady?.(convId);
-
   const conv = await params.runtime.conversation(convId, params.context);
   if (!conv) {
     return { conversationId: convId, status: "failed", error: "Failed to open agent conversation" };
   }
 
-  const sub = await conv.submit(
-    { type: "input", content: params.brief, requestId: params.requestId },
-    params.context,
-  );
-  const settled = await sub.wait(params.context);
+  params.onConversationReady?.(convId, sessionId, () => conv.abort(params.context));
+
+  const preSubmitAbort = params.getAbortReason?.();
+  if (preSubmitAbort) {
+    return { conversationId: convId, status: "failed", error: preSubmitAbort };
+  }
+
+  let settled: { status: string; answer?: string; reason?: string };
+  try {
+    const sub = await conv.submit(
+      { type: "input", content: params.brief, requestId: params.requestId },
+      params.context,
+    );
+    settled = await sub.wait(params.context);
+  } catch (err) {
+    const submittedBeforeErr = params.getResult(convId);
+    if (submittedBeforeErr) {
+      return { conversationId: convId, result: submittedBeforeErr, status: "completed" };
+    }
+    const abortReason = params.getAbortReason?.();
+    if (abortReason) {
+      return { conversationId: convId, status: "failed", error: abortReason };
+    }
+    throw err;
+  }
 
   const submitted = params.getResult(convId);
   if (submitted) {
     return { conversationId: convId, result: submitted, status: "completed" };
+  }
+
+  const abortReasonAfterRun = params.getAbortReason?.();
+  if (abortReasonAfterRun) {
+    return { conversationId: convId, status: "failed", error: abortReasonAfterRun };
   }
 
   // If the model ended with text or hit turn_limit without calling the terminal tool, nudge once cleanly!
@@ -1591,18 +1632,37 @@ async function runAgentConversation<TResult>(params: {
       return undefined;
     }, params.context);
 
-    const nudgeSub = await conv.submit(
-      {
-        type: "input",
-        content: `STOP reading files immediately. You have reached your inspection budget. Call the \`${params.toolName}\` tool NOW with what you have already verified (do not call any other tool).`,
-        requestId: `${params.requestId}:nudge`,
-      },
-      params.context,
-    );
-    const nudgeSettled = await nudgeSub.wait(params.context);
+    let nudgeSettled: { status: string; answer?: string; reason?: string };
+    try {
+      const nudgeSub = await conv.submit(
+        {
+          type: "input",
+          content: `STOP reading files immediately. You have reached your inspection budget. Keep reasoning brief (a few sentences) and call \`${params.toolName}\` immediately with concise, high-signal findings based on what you have already verified (do not call any other tool).`,
+          requestId: `${params.requestId}:nudge`,
+        },
+        params.context,
+      );
+      nudgeSettled = await nudgeSub.wait(params.context);
+    } catch (err) {
+      const afterNudgeErr = params.getResult(convId);
+      if (afterNudgeErr) {
+        return { conversationId: convId, result: afterNudgeErr, status: "completed" };
+      }
+      const abortReason = params.getAbortReason?.();
+      if (abortReason) {
+        return { conversationId: convId, status: "failed", error: abortReason };
+      }
+      throw err;
+    }
+
     const afterNudge = params.getResult(convId);
     if (afterNudge) {
       return { conversationId: convId, result: afterNudge, status: "completed" };
+    }
+
+    const abortReasonAfterNudge = params.getAbortReason?.();
+    if (abortReasonAfterNudge) {
+      return { conversationId: convId, status: "failed", error: abortReasonAfterNudge };
     }
 
     const answerId = nudgeSettled.answer ?? settled.answer;
@@ -1613,6 +1673,11 @@ async function runAgentConversation<TResult>(params: {
         return { conversationId: convId, result: parsed, status: "fallback" };
       }
     }
+  }
+
+  const finalAbortReason = params.getAbortReason?.();
+  if (finalAbortReason) {
+    return { conversationId: convId, status: "failed", error: finalAbortReason };
   }
 
   return {
@@ -1656,11 +1721,22 @@ export async function runAesotericReview(
       ? Math.max(0, Math.floor(request.verifierSoftWrapUpAfterTurns))
       : undefined;
   const maxTokensPerTurn = request.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS;
+  const requestedSubmitOnlyMaxTokens =
+    request.submitOnlyMaxTokens !== undefined &&
+    Number.isFinite(request.submitOnlyMaxTokens) &&
+    request.submitOnlyMaxTokens > 0
+      ? Math.max(1, Math.floor(request.submitOnlyMaxTokens))
+      : DEFAULT_SUBMIT_ONLY_MAX_TOKENS;
+  const submitOnlyMaxTokens = Math.min(maxTokensPerTurn, requestedSubmitOnlyMaxTokens);
   const temperature = request.temperature ?? DEFAULT_TEMPERATURE;
   const topP = request.topP ?? DEFAULT_TOP_P;
   const streamTimeoutMs = request.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS;
   const perTurnTimeoutMs = request.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS;
   const reviewTimeoutMs = request.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
+  const reviewTimeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1000));
+  const formatGracefulTimeoutError = () => `Aborted by graceful review timeout (${reviewTimeoutSec}s)`;
+  const formatStage1CutoffError = (sec: number) =>
+    `Aborted by Stage 1 budget cutoff (${sec}s) to preserve Stage 2 verification`;
   const prewarmFallbackMs =
     request.staggerMs !== undefined ? Math.max(0, request.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS;
   const inlineDiffMaxChars =
@@ -1841,6 +1917,10 @@ export async function runAesotericReview(
     tieBreakerDurationMs: 0,
   };
 
+  const conversationSessionIds = new Map<ConversationId, string>();
+  const submitOnlySessionIds = new Set<string>();
+  const sessionAbortSignals = new Map<string, AbortSignal>();
+
   const { models, providerId, modelId, baseUrl } = createAesotericModels({
     baseUrl: request.baseUrl,
     modelId: request.modelId,
@@ -1851,6 +1931,15 @@ export async function runAesotericReview(
     perTurnTimeoutMs,
     strictZdr,
     abortSignal: modelAbortSignal,
+    resolveSessionOverrides: (sessionId) => {
+      const maxTokens = submitOnlySessionIds.has(sessionId) ? submitOnlyMaxTokens : undefined;
+      const abortSignal = sessionAbortSignals.get(sessionId);
+      if (maxTokens === undefined && abortSignal === undefined) return undefined;
+      return {
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(abortSignal !== undefined ? { abortSignal } : {}),
+      };
+    },
     onFirstChunk: () => {
       if (!prewarmDone) {
         log(`First streamed chunk received — shared KV prefix pre-warmed`, "init");
@@ -1897,17 +1986,43 @@ export async function runAesotericReview(
   const maybeReadTargetSnippet = (cluster: CandidateCluster) =>
     snapshot.headMatchesWorkingTree ? readTargetSnippetForCluster(repoRealPath, cluster) : undefined;
 
-  // Proactive Stage 1 & Stage 2 wall-clock wrap-up state:
-  // - Stage 1 timer is armed ONLY when Stage 1 launches (never during Stage 0 Triage), at 50% of the
-  //   remaining reviewTimeoutMs budget aligned to `timeoutArmedAt`, leaving at least 50% for Stage 2.
+  const enterSubmitOnlyMode = (
+    conversationId: ConversationId,
+    requiredTool: ReviewTerminalToolName,
+  ) => {
+    enableSubmitOnlyMode(conversationId, requiredTool);
+    const sid = conversationSessionIds.get(conversationId);
+    if (sid) {
+      submitOnlySessionIds.add(sid);
+    }
+  };
+
+  // Proactive Stage 1 & Stage 2 wall-clock budget state:
+  // - Stage 1 timers are armed ONLY when Stage 1 launches (never during Stage 0 Triage):
+  //   * 40% of remaining reviewTimeoutMs budget -> switch active Finders to submit-only mode (with submitOnlyMaxTokens cap)
+  //   * 65% of remaining reviewTimeoutMs budget -> hard-abort any straggler Finder via its own per-Finder AbortController
+  //     (never touching the global review abort controller), guaranteeing >=35% of remaining budget for Stage 2 Verifiers!
   // - Stage 2 timer is armed ONLY when Stage 2 launches (clusters.length > 0), at 75% of the remaining
   //   reviewTimeoutMs budget, switching active Verifiers to submit-only mode before soft timeout.
   let timeoutArmedAt: number | undefined;
   let stage1Completed = false;
   let stage1WrapUpTriggered = false;
   let stage1WrapUpLogged = false;
+  let stage1CutoffTriggered = false;
+  let stage1CutoffSec: number | undefined;
+  let stage1CutoffLogged = false;
   const activeFinderConversations = new Set<ConversationId>();
+  const activeFinderControllers = new Map<
+    ConversationId,
+    {
+      lens: FinderLensId;
+      controller: AbortController;
+      abortConversation: () => Promise<void>;
+      markAbortedByCutoff: (sec: number) => void;
+    }
+  >();
   let stage1WrapUpTimer: ReturnType<typeof setTimeout> | undefined;
+  let stage1HardCutoffTimer: ReturnType<typeof setTimeout> | undefined;
 
   let stage2Completed = false;
   let stage2WrapUpTriggered = false;
@@ -1915,19 +2030,30 @@ export async function runAesotericReview(
   const activeVerifierConversations = new Set<ConversationId>();
   let stage2WrapUpTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const clearStage1Timers = () => {
+    if (stage1WrapUpTimer) {
+      clearTimeout(stage1WrapUpTimer);
+      stage1WrapUpTimer = undefined;
+    }
+    if (stage1HardCutoffTimer) {
+      clearTimeout(stage1HardCutoffTimer);
+      stage1HardCutoffTimer = undefined;
+    }
+  };
+
   const triggerStage1WrapUp = () => {
     if (stage1Completed || isStopped()) return;
     stage1WrapUpTriggered = true;
     const switchedConvIds = new Set<ConversationId>();
     for (const convId of activeFinderConversations) {
       if (!submissions.has(convId)) {
-        enableSubmitOnlyMode(convId, "submit_findings");
+        enterSubmitOnlyMode(convId, "submit_findings");
         switchedConvIds.add(convId);
       }
     }
     for (const [lens, convId] of partialState.startedFinderConversations.entries()) {
       if (!partialState.completedFinders.has(lens) && !submissions.has(convId)) {
-        enableSubmitOnlyMode(convId, "submit_findings");
+        enterSubmitOnlyMode(convId, "submit_findings");
         switchedConvIds.add(convId);
       }
     }
@@ -1940,16 +2066,55 @@ export async function runAesotericReview(
     }
   };
 
-  const armStage1WrapUpTimer = () => {
-    if (stage1WrapUpTimer || stage1Completed || stage1WrapUpTriggered || isStopped()) return;
+  const triggerStage1HardCutoff = () => {
+    if (stage1Completed || isStopped()) return;
+    stage1WrapUpTriggered = true;
+    stage1CutoffTriggered = true;
+    const cutoffSec = Math.max(
+      1,
+      Math.round((Date.now() - (partialState.findersStartedAt ?? timeoutArmedAt ?? overallStart)) / 1000),
+    );
+    stage1CutoffSec = cutoffSec;
+    const cutoffMsg = formatStage1CutoffError(cutoffSec);
+    resolvePrewarm();
+
+    const abortedLenses: FinderLensId[] = [];
+    for (const [convId, entry] of activeFinderControllers.entries()) {
+      if (!submissions.has(convId) && !partialState.completedFinders.has(entry.lens)) {
+        entry.markAbortedByCutoff(cutoffSec);
+        entry.controller.abort(new Error(cutoffMsg));
+        void entry.abortConversation().catch(() => {});
+        abortedLenses.push(entry.lens);
+      }
+    }
+    if (!stage1CutoffLogged) {
+      stage1CutoffLogged = true;
+      emitProgress(
+        "finder",
+        `Stage 1 budget cutoff (${cutoffSec}s) reached — aborting ${abortedLenses.length} straggler Finder(s)${abortedLenses.length > 0 ? ` [${abortedLenses.join(", ")}]` : ""} to preserve Stage 2 verification`,
+      );
+    }
+  };
+
+  const armStage1BudgetTimers = () => {
+    if (stage1Completed || isStopped()) return;
     if (!Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0) return;
     const baseline = timeoutArmedAt ?? Date.now();
     const remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline));
-    const stage1WrapUpDelayMs = Math.floor(remainingMs * 0.5);
-    stage1WrapUpTimer = setTimeout(() => {
-      triggerStage1WrapUp();
-    }, stage1WrapUpDelayMs);
-    stage1WrapUpTimer.unref?.();
+    if (!stage1WrapUpTimer && !stage1WrapUpTriggered) {
+      const stage1WrapUpDelayMs = Math.floor(remainingMs * STAGE1_WRAP_UP_BUDGET_FRACTION);
+      stage1WrapUpTimer = setTimeout(() => {
+        triggerStage1WrapUp();
+      }, stage1WrapUpDelayMs);
+      stage1WrapUpTimer.unref?.();
+    }
+    if (!stage1HardCutoffTimer && !stage1CutoffTriggered) {
+      const stage1HardCutoffDelayMs = Math.floor(remainingMs * STAGE1_HARD_CUTOFF_BUDGET_FRACTION);
+      stage1HardCutoffTimer = setTimeout(() => {
+        triggerStage1HardCutoff();
+      }, stage1HardCutoffDelayMs);
+      stage1HardCutoffTimer.unref?.();
+    }
   };
 
   const triggerStage2WrapUp = () => {
@@ -1958,13 +2123,13 @@ export async function runAesotericReview(
     const switchedConvIds = new Set<ConversationId>();
     for (const convId of activeVerifierConversations) {
       if (!verifications.has(convId)) {
-        enableSubmitOnlyMode(convId, "submit_verification");
+        enterSubmitOnlyMode(convId, "submit_verification");
         switchedConvIds.add(convId);
       }
     }
     for (const [clusterId, convId] of partialState.startedVerifierConversations.entries()) {
       if (!partialState.completedVerifiers.has(clusterId) && !verifications.has(convId)) {
-        enableSubmitOnlyMode(convId, "submit_verification");
+        enterSubmitOnlyMode(convId, "submit_verification");
         switchedConvIds.add(convId);
       }
     }
@@ -1982,7 +2147,7 @@ export async function runAesotericReview(
     if (!Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0) return;
     const baseline = timeoutArmedAt ?? Date.now();
     const remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline));
-    const stage2WrapUpDelayMs = Math.floor(remainingMs * 0.75);
+    const stage2WrapUpDelayMs = Math.floor(remainingMs * STAGE2_WRAP_UP_BUDGET_FRACTION);
     stage2WrapUpTimer = setTimeout(() => {
       triggerStage2WrapUp();
     }, stage2WrapUpDelayMs);
@@ -2014,13 +2179,17 @@ export async function runAesotericReview(
           toolName: "submit_triage",
           getResult: (convId) => triageSubmissions.get(convId),
           parseFallback: tryParseFallbackTriageJson,
-          onConversationReady: (convId) => {
+          onConversationReady: (convId, sessionId) => {
+            if (sessionId) {
+              conversationSessionIds.set(convId, sessionId);
+            }
             partialState.triageConversationId = convId;
             conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" });
             registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
           },
-          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_triage"),
+          onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
+          getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
@@ -2068,6 +2237,28 @@ export async function runAesotericReview(
         }
 
         const agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        if (stage1CutoffTriggered && !stage1Completed && !isStopped()) {
+          const cutoffMsg = formatStage1CutoffError(stage1CutoffSec ?? 1);
+          const skippedResult: FinderTaskOutput = {
+            lens: task.input.lens,
+            findings: [],
+            durationMs: 0,
+            status: "failed",
+            error: cutoffMsg,
+          };
+          partialState.completedFinders.set(task.input.lens, skippedResult);
+          emitProgress(
+            "finder",
+            `${agentLabel} failed in 0.0s (0 candidate(s)) — ${cutoffMsg}`,
+            { agent: agentLabel },
+          );
+          await runtime.commit(
+            () => ({ status: "terminal", outcome: { status: "completed", result: skippedResult } }),
+            context,
+          );
+          return;
+        }
+
         if (stage1WrapUpTriggered && !stage1Completed && !isStopped()) {
           const skippedResult: FinderTaskOutput = {
             lens: task.input.lens,
@@ -2095,8 +2286,11 @@ export async function runAesotericReview(
           `${agentLabel} started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`,
           { agent: agentLabel },
         );
+        const finderAbortController = new AbortController();
+        let finderAbortedByCutoffSec: number | undefined;
         let runRes;
         let finderConvId: ConversationId | undefined;
+        let finderSessionId: string | undefined;
         try {
           runRes = await runAgentConversation<SubmissionPayload>({
             runtime: runtime as never,
@@ -2109,20 +2303,52 @@ export async function runAesotericReview(
             toolName: "submit_findings",
             getResult: (convId) => submissions.get(convId),
             parseFallback: tryParseFallbackJson,
-            onConversationReady: (convId) => {
+            onConversationReady: (convId, sessionId, abortConversation) => {
               finderConvId = convId;
+              finderSessionId = sessionId || undefined;
+              if (sessionId) {
+                conversationSessionIds.set(convId, sessionId);
+                sessionAbortSignals.set(sessionId, finderAbortController.signal);
+              }
               partialState.startedFinderConversations.set(task.input.lens, convId);
               activeFinderConversations.add(convId);
+              activeFinderControllers.set(convId, {
+                lens: task.input.lens,
+                controller: finderAbortController,
+                abortConversation,
+                markAbortedByCutoff: (sec) => {
+                  finderAbortedByCutoffSec = sec;
+                },
+              });
               conversationMeta.set(convId, { stage: "finder", label: agentLabel });
               registerFinderConversation(convId);
+              if (stage1CutoffTriggered && !stage1Completed && !isStopped()) {
+                const sec = stage1CutoffSec ?? 1;
+                finderAbortedByCutoffSec = sec;
+                finderAbortController.abort(new Error(formatStage1CutoffError(sec)));
+              } else if (stage1WrapUpTriggered && !stage1Completed && !isStopped()) {
+                enterSubmitOnlyMode(convId, "submit_findings");
+              }
             },
-            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_findings"),
-            shouldAbortNudge: isStopped,
+            onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_findings"),
+            shouldAbortNudge: () =>
+              isStopped() || stage1CutoffTriggered || finderAbortedByCutoffSec !== undefined,
+            getAbortReason: () => {
+              if (timedOut) return formatGracefulTimeoutError();
+              if (finderAbortedByCutoffSec !== undefined) {
+                return formatStage1CutoffError(finderAbortedByCutoffSec);
+              }
+              return undefined;
+            },
             context: context as never,
           });
         } finally {
           if (finderConvId !== undefined) {
             activeFinderConversations.delete(finderConvId);
+            activeFinderControllers.delete(finderConvId);
+          }
+          if (finderSessionId) {
+            sessionAbortSignals.delete(finderSessionId);
           }
           if (task.input.isPrewarmLeader) {
             resolvePrewarm();
@@ -2192,18 +2418,22 @@ export async function runAesotericReview(
             toolName: "submit_verification",
             getResult: (convId) => verifications.get(convId),
             parseFallback: tryParseFallbackVerificationJson,
-            onConversationReady: (convId) => {
+            onConversationReady: (convId, sessionId) => {
               verifierConvId = convId;
+              if (sessionId) {
+                conversationSessionIds.set(convId, sessionId);
+              }
               partialState.startedVerifierConversations.set(cluster.clusterId, convId);
               activeVerifierConversations.add(convId);
               conversationMeta.set(convId, { stage: "verifier", label: agentLabel });
               registerCandidateVerifierConversation(convId, cluster.primary);
               if (stage2WrapUpTriggered && !stage2Completed && !isStopped()) {
-                enableSubmitOnlyMode(convId, "submit_verification");
+                enterSubmitOnlyMode(convId, "submit_verification");
               }
             },
-            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
+            onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
             shouldAbortNudge: isStopped,
+            getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
             context: context as never,
           });
         } finally {
@@ -2265,13 +2495,17 @@ export async function runAesotericReview(
           toolName: "submit_verification",
           getResult: (convId) => verifications.get(convId),
           parseFallback: tryParseFallbackVerificationJson,
-          onConversationReady: (convId) => {
+          onConversationReady: (convId, sessionId) => {
+            if (sessionId) {
+              conversationSessionIds.set(convId, sessionId);
+            }
             partialState.startedTieBreakerConversations.set(cluster.clusterId, convId);
             conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel });
             registerCandidateVerifierConversation(convId, cluster.primary);
           },
-          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
+          onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
+          getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
@@ -2402,7 +2636,7 @@ export async function runAesotericReview(
         partialState.specialistsCount = triageCtx.specialistsCount;
         partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
         partialState.findersStartedAt = findersStartedAt;
-        armStage1WrapUpTimer();
+        armStage1BudgetTimers();
         emitProgress(
           "finder",
           `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
@@ -2529,7 +2763,7 @@ export async function runAesotericReview(
         partialState.specialistsCount = triageCtx.specialistsCount;
         partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
         partialState.findersStartedAt = findersStartedAt;
-        armStage1WrapUpTimer();
+        armStage1BudgetTimers();
         emitProgress(
           "finder",
           `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
@@ -2597,7 +2831,7 @@ export async function runAesotericReview(
           return;
         }
 
-        if (cp.nextIndex < cp.finderLaunchSpecs.length && !stage1WrapUpTriggered) {
+        if (cp.nextIndex < cp.finderLaunchSpecs.length && !stage1WrapUpTriggered && !stage1CutoffTriggered) {
           const finderMaxTurns = resolveFinderMaxTurns(
             cp.triageCtx.reviewLevel,
             task.input.explicitFinderMaxTurns,
@@ -2644,7 +2878,7 @@ export async function runAesotericReview(
           return;
         }
 
-        if (cp.nextIndex < cp.finderLaunchSpecs.length && stage1WrapUpTriggered) {
+        if (cp.nextIndex < cp.finderLaunchSpecs.length && (stage1WrapUpTriggered || stage1CutoffTriggered)) {
           const skippedLenses: FinderLensId[] = [];
           for (let i = cp.nextIndex; i < cp.finderLaunchSpecs.length; i++) {
             const spec = cp.finderLaunchSpecs[i];
@@ -2666,10 +2900,7 @@ export async function runAesotericReview(
         }
 
         stage1Completed = true;
-        if (stage1WrapUpTimer) {
-          clearTimeout(stage1WrapUpTimer);
-          stage1WrapUpTimer = undefined;
-        }
+        clearStage1Timers();
         const findersDurationMs = Date.now() - cp.findersStartedAt;
         const finderResults = completedFinderResults;
         const allCandidates = finderResults.flatMap((r) => r.findings);
@@ -3137,6 +3368,12 @@ export async function runAesotericReview(
 
       const timer = setTimeout(() => {
         timedOut = true;
+        clearStage1Timers();
+        if (stage2WrapUpTimer) {
+          clearTimeout(stage2WrapUpTimer);
+          stage2WrapUpTimer = undefined;
+        }
+        resolvePrewarm();
         emitProgress(
           "timeout",
           `Review reached graceful soft-timeout (${(reviewTimeoutMs / 1000).toFixed(1)}s) — aborting pending turns and synthesizing partial findings`,
@@ -3150,6 +3387,12 @@ export async function runAesotericReview(
 
       const onExternalAbort = () => {
         externallyAborted = true;
+        clearStage1Timers();
+        if (stage2WrapUpTimer) {
+          clearTimeout(stage2WrapUpTimer);
+          stage2WrapUpTimer = undefined;
+        }
+        resolvePrewarm();
         emitProgress("abort", `External abort signal received — aborting orchestrator task bottom-up`);
         void harness.abortTask(orchestratorId, context).catch(() => {});
       };
@@ -3166,10 +3409,7 @@ export async function runAesotericReview(
         settled = await harness.waitForTask(orchestratorId, context);
       } finally {
         clearTimeout(timer);
-        if (stage1WrapUpTimer) {
-          clearTimeout(stage1WrapUpTimer);
-          stage1WrapUpTimer = undefined;
-        }
+        clearStage1Timers();
         if (stage2WrapUpTimer) {
           clearTimeout(stage2WrapUpTimer);
           stage2WrapUpTimer = undefined;

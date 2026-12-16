@@ -1,6 +1,6 @@
 {
   "name": "@aesoteric/core",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Core multi-agent code review, automation, and Daybreak security engine powered by @earendil-works/pi-durable",
   "type": "module",
   "license": "MIT",

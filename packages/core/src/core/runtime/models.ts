@@ -44,6 +44,7 @@ export const DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso";
 export const DEFAULT_TEMPERATURE = 1.0;
 export const DEFAULT_TOP_P = 0.95;
 export const DEFAULT_MAX_TOKENS = 131_072;
+export const DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 8_192;
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 export const MIN_THINKING_OUTPUT_HEADROOM_TOKENS = 65_536;
 export const DEFAULT_STREAM_TIMEOUT_MS = 300_000; // 5-minute idle-chunk timeout
@@ -225,21 +226,35 @@ export async function countTokensViaApi(params: {
   }
 }
 
+export interface SessionStreamOverrides {
+  /** Per-turn maxTokens cap (e.g., on submit-only turns), applied without altering thinkingLevel or prompt prefix. */
+  maxTokens?: number;
+  /** Per-session AbortSignal (e.g., per-Finder Stage 1 cutoff), independent of global review abort. */
+  abortSignal?: AbortSignal;
+}
+
 /**
  * Wraps a pi-ai ProviderStreams implementation with:
  * 1. A total per-turn wall-clock timeout (in addition to idle-chunk streamTimeoutMs).
  * 2. An optional `onFirstChunk` hook fired as soon as the first streamed token chunk arrives.
  * 3. External `AbortSignal` propagation.
+ * 4. Optional per-session `maxTokens` / `abortSignal` overrides keyed by `options.sessionId`
+ *    (KV-cache-safe: never modifies `reasoning` / `thinkingLevel` or prompt prefix).
  */
 export function wrapApiWithPerTurnTimeout(
   baseApi: ProviderStreams,
   perTurnTimeoutMs: number,
-  hooks?: { onFirstChunk?: () => void; abortSignal?: AbortSignal },
+  hooks?: {
+    onFirstChunk?: () => void;
+    abortSignal?: AbortSignal;
+    resolveSessionOverrides?: (sessionId: string) => SessionStreamOverrides | undefined;
+  },
 ): ProviderStreams {
   const hasTimeout = Number.isFinite(perTurnTimeoutMs) && perTurnTimeoutMs > 0;
   const onFirstChunk = hooks?.onFirstChunk;
   const externalSignal = hooks?.abortSignal;
-  if (!hasTimeout && !onFirstChunk && !externalSignal) {
+  const resolveSessionOverrides = hooks?.resolveSessionOverrides;
+  if (!hasTimeout && !onFirstChunk && !externalSignal && !resolveSessionOverrides) {
     return baseApi;
   }
 
@@ -247,6 +262,17 @@ export function wrapApiWithPerTurnTimeout(
     options: TOpts,
     invoke: (guardedOptions: TOpts) => ReturnType<ProviderStreams["stream"]>,
   ): ReturnType<ProviderStreams["stream"]> => {
+    const sessionId = options?.sessionId;
+    const sessionOverride =
+      sessionId && resolveSessionOverrides ? resolveSessionOverrides(sessionId) : undefined;
+    const sessionSignal = sessionOverride?.abortSignal;
+    const overrideMaxTokens =
+      sessionOverride?.maxTokens !== undefined &&
+      Number.isFinite(sessionOverride.maxTokens) &&
+      sessionOverride.maxTokens > 0
+        ? Math.max(1, Math.floor(sessionOverride.maxTokens))
+        : undefined;
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     const callerSignal = options?.signal;
     const onCallerAbort = () => {
@@ -256,6 +282,7 @@ export function wrapApiWithPerTurnTimeout(
     const signals: AbortSignal[] = [];
     if (callerSignal) signals.push(callerSignal);
     if (externalSignal) signals.push(externalSignal);
+    if (sessionSignal) signals.push(sessionSignal);
 
     let guardedOptions = options;
     if (hasTimeout) {
@@ -265,21 +292,31 @@ export function wrapApiWithPerTurnTimeout(
       }, perTurnTimeoutMs);
       timer.unref?.();
 
-      if (callerSignal?.aborted || externalSignal?.aborted) {
+      if (callerSignal?.aborted || externalSignal?.aborted || sessionSignal?.aborted) {
         clearTimeout(timer);
       } else {
         callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
         externalSignal?.addEventListener("abort", onCallerAbort, { once: true });
+        sessionSignal?.addEventListener("abort", onCallerAbort, { once: true });
       }
 
       signals.push(turnController.signal);
     }
 
-    if (signals.length > 0) {
-      const combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    const effectiveMaxTokens =
+      overrideMaxTokens !== undefined
+        ? options?.maxTokens !== undefined
+          ? Math.min(options.maxTokens, overrideMaxTokens)
+          : overrideMaxTokens
+        : undefined;
+
+    if (signals.length > 0 || effectiveMaxTokens !== undefined) {
+      const combinedSignal =
+        signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
       guardedOptions = {
         ...(options ?? {}),
-        signal: combinedSignal,
+        ...(combinedSignal ? { signal: combinedSignal } : {}),
+        ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
       } as TOpts;
     }
 
@@ -287,6 +324,7 @@ export function wrapApiWithPerTurnTimeout(
       if (timer) clearTimeout(timer);
       if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
       if (externalSignal) externalSignal.removeEventListener("abort", onCallerAbort);
+      if (sessionSignal) sessionSignal.removeEventListener("abort", onCallerAbort);
     };
 
     try {
@@ -342,6 +380,7 @@ export interface CreateAesotericModelsOptions {
   strictZdr?: boolean;
   onFirstChunk?: () => void;
   abortSignal?: AbortSignal;
+  resolveSessionOverrides?: (sessionId: string) => SessionStreamOverrides | undefined;
 }
 
 export interface CreatedAesotericModels {
@@ -464,6 +503,7 @@ export function createAesotericModels(options: CreateAesotericModelsOptions = {}
   const api = wrapApiWithPerTurnTimeout(baseApi, perTurnTimeoutMs, {
     onFirstChunk: options.onFirstChunk,
     abortSignal: options.abortSignal,
+    resolveSessionOverrides: options.resolveSessionOverrides,
   });
 
   const provider = createProvider({

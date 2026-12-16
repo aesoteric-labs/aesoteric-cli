@@ -54929,7 +54929,7 @@ init_ids();
 init_scan();
 
 // ../core/dist/core/runtime/models.js
-var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_CONTEXT_WINDOW = 1048576;
+var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 8192, DEFAULT_CONTEXT_WINDOW = 1048576;
 var DEFAULT_STREAM_TIMEOUT_MS = 3e5, DEFAULT_PER_TURN_TIMEOUT_MS = 12e5, DEFAULT_REVIEW_TIMEOUT_MS = 24e5, DEFAULT_PREWARM_FALLBACK_MS = 3e4, DEFAULT_EFFORT = "high";
 var DEFAULT_MAX_TURNS_FINDER = 7, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
   quick: 5,
@@ -54962,30 +54962,32 @@ function resolveInferenceProtocol(baseUrl, explicitProtocol) {
   return "openai-completions";
 }
 function wrapApiWithPerTurnTimeout(baseApi, perTurnTimeoutMs, hooks) {
-  let hasTimeout = Number.isFinite(perTurnTimeoutMs) && perTurnTimeoutMs > 0, onFirstChunk = hooks?.onFirstChunk, externalSignal = hooks?.abortSignal;
-  if (!hasTimeout && !onFirstChunk && !externalSignal)
+  let hasTimeout = Number.isFinite(perTurnTimeoutMs) && perTurnTimeoutMs > 0, onFirstChunk = hooks?.onFirstChunk, externalSignal = hooks?.abortSignal, resolveSessionOverrides = hooks?.resolveSessionOverrides;
+  if (!hasTimeout && !onFirstChunk && !externalSignal && !resolveSessionOverrides)
     return baseApi;
   let withTurnGuard = (options, invoke) => {
-    let timer, callerSignal = options?.signal, onCallerAbort = () => {
+    let sessionId = options?.sessionId, sessionOverride = sessionId && resolveSessionOverrides ? resolveSessionOverrides(sessionId) : void 0, sessionSignal = sessionOverride?.abortSignal, overrideMaxTokens = sessionOverride?.maxTokens !== void 0 && Number.isFinite(sessionOverride.maxTokens) && sessionOverride.maxTokens > 0 ? Math.max(1, Math.floor(sessionOverride.maxTokens)) : void 0, timer, callerSignal = options?.signal, onCallerAbort = () => {
       timer && clearTimeout(timer);
     }, signals = [];
-    callerSignal && signals.push(callerSignal), externalSignal && signals.push(externalSignal);
+    callerSignal && signals.push(callerSignal), externalSignal && signals.push(externalSignal), sessionSignal && signals.push(sessionSignal);
     let guardedOptions = options;
     if (hasTimeout) {
       let turnController = new AbortController();
       timer = setTimeout(() => {
         turnController.abort(new Error(`Per-turn wall-clock timeout exceeded (${perTurnTimeoutMs}ms)`));
-      }, perTurnTimeoutMs), timer.unref?.(), callerSignal?.aborted || externalSignal?.aborted ? clearTimeout(timer) : (callerSignal?.addEventListener("abort", onCallerAbort, { once: !0 }), externalSignal?.addEventListener("abort", onCallerAbort, { once: !0 })), signals.push(turnController.signal);
+      }, perTurnTimeoutMs), timer.unref?.(), callerSignal?.aborted || externalSignal?.aborted || sessionSignal?.aborted ? clearTimeout(timer) : (callerSignal?.addEventListener("abort", onCallerAbort, { once: !0 }), externalSignal?.addEventListener("abort", onCallerAbort, { once: !0 }), sessionSignal?.addEventListener("abort", onCallerAbort, { once: !0 })), signals.push(turnController.signal);
     }
-    if (signals.length > 0) {
-      let combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    let effectiveMaxTokens = overrideMaxTokens !== void 0 ? options?.maxTokens !== void 0 ? Math.min(options.maxTokens, overrideMaxTokens) : overrideMaxTokens : void 0;
+    if (signals.length > 0 || effectiveMaxTokens !== void 0) {
+      let combinedSignal = signals.length === 0 ? void 0 : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
       guardedOptions = {
         ...options ?? {},
-        signal: combinedSignal
+        ...combinedSignal ? { signal: combinedSignal } : {},
+        ...effectiveMaxTokens !== void 0 ? { maxTokens: effectiveMaxTokens } : {}
       };
     }
     let cleanup = () => {
-      timer && clearTimeout(timer), callerSignal && callerSignal.removeEventListener("abort", onCallerAbort), externalSignal && externalSignal.removeEventListener("abort", onCallerAbort);
+      timer && clearTimeout(timer), callerSignal && callerSignal.removeEventListener("abort", onCallerAbort), externalSignal && externalSignal.removeEventListener("abort", onCallerAbort), sessionSignal && sessionSignal.removeEventListener("abort", onCallerAbort);
     };
     try {
       let eventStream = invoke(guardedOptions);
@@ -55087,7 +55089,8 @@ function createAesotericModels(options = {}) {
     }
   }, baseApi = protocol === "anthropic-messages" ? anthropicMessagesApi() : openAICompletionsApi(), api = wrapApiWithPerTurnTimeout(baseApi, perTurnTimeoutMs, {
     onFirstChunk: options.onFirstChunk,
-    abortSignal: options.abortSignal
+    abortSignal: options.abortSignal,
+    resolveSessionOverrides: options.resolveSessionOverrides
   }), provider2 = createProvider({
     id: providerId,
     name: "Aesoteric",
@@ -56298,18 +56301,18 @@ var TRIAGE_INLINE_ONLY_ERROR = "Triage with an inline diff must not browse files
 function formatSubmitOnlyExplorationError(requiredTool) {
   switch (requiredTool) {
     case "submit_triage":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
     case "submit_verification":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_verification` immediately with concise, high-signal findings (keep/drop decision, confidence 0-100, and code-backed reason).";
     case "submit_findings":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_findings` immediately with what you have already verified (or an empty findings array if none).";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_findings` immediately with concise, high-signal findings you have already verified (or an empty findings array if none).";
   }
 }
 function formatFinderSoftWrapUpNote(completedTurns) {
-  return `[Review Pacing] You have completed ${completedTurns} investigation turns. Finish verifying your active hypotheses on the PR's changed code and call submit_findings as soon as you are ready; avoid drifting into unrelated modules.`;
+  return `[Review Pacing] You have completed ${completedTurns} investigation turns. Keep reasoning brief (a few sentences) and call submit_findings immediately with concise, high-signal findings as soon as your active hypotheses are verified; avoid drifting into unrelated modules.`;
 }
 function formatVerifierSoftWrapUpNote(completedTurns) {
-  return `[Review Pacing] You have completed ${completedTurns} verification turns. Call submit_verification immediately with your keep/drop decision, calibrated confidence (0-100), and code-backed reason \u2014 avoid drifting into unrelated modules.`;
+  return `[Review Pacing] You have completed ${completedTurns} verification turns. Keep reasoning brief (a few sentences) and call submit_verification immediately with your concise keep/drop decision, calibrated confidence (0-100), and code-backed reason \u2014 avoid drifting into unrelated modules.`;
 }
 function createReviewExtension(params) {
   let repoRealPath = fs11.realpathSync(params.repoPath), defaultBase = assertSafeGitRef(params.baseSha, "baseSha"), defaultHead = assertSafeGitRef(params.headSha, "headSha"), softWrapUpAfterTurns = params.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = params.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.verifierSoftWrapUpAfterTurns)) : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, triageSubmissions = /* @__PURE__ */ new Map(), submissions = /* @__PURE__ */ new Map(), verifications = /* @__PURE__ */ new Map(), triageConversations = /* @__PURE__ */ new Set(), triageInlineOnly = /* @__PURE__ */ new Set(), submitOnlyConversations = /* @__PURE__ */ new Map(), finderConversations = /* @__PURE__ */ new Set(), candidateVerifierFallbacks = /* @__PURE__ */ new Map(), verifierCandidateCounts = /* @__PURE__ */ new Map(), registerTriageConversation = (conversationId, options) => {
@@ -57072,7 +57075,7 @@ ${out}` }] };
 
 // ../core/dist/workflows/review/pipeline.js
 import fs13 from "node:fs";
-var DEFAULT_MAX_TURNS_TRIAGE = 4, DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2, DEFAULT_MAX_TOTAL_FINDERS = 5, SMALL_DIFF_MAX_FILES = 2, SMALL_DIFF_MAX_LINES = 150, SMALL_DIFF_MAX_TOTAL_FINDERS = 2;
+var DEFAULT_MAX_TURNS_TRIAGE = 4, DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2, DEFAULT_MAX_TOTAL_FINDERS = 5, SMALL_DIFF_MAX_FILES = 2, SMALL_DIFF_MAX_LINES = 150, SMALL_DIFF_MAX_TOTAL_FINDERS = 2, STAGE1_WRAP_UP_BUDGET_FRACTION = 0.4, STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.65, STAGE2_WRAP_UP_BUDGET_FRACTION = 0.75;
 function isSmallDiffPr(snapshot) {
   return snapshot.changedFiles.length <= SMALL_DIFF_MAX_FILES && snapshot.nonLockfileChangedLines <= SMALL_DIFF_MAX_LINES;
 }
@@ -57711,11 +57714,11 @@ async function readAssistantEntryText(runtime, answerId, context) {
   }, context), answerText;
 }
 async function runAgentConversation(params) {
-  let convId;
+  let convId, sessionId = "";
   if (await params.runtime.commit(async (tx) => {
     let existing = (await tx.scanConversations({ ownerTaskId: params.taskId }, 1)).items[0];
     if (existing) {
-      convId = existing.id;
+      convId = existing.id, sessionId = (await tx.doc(ProviderDoc, existing.id)).sessionId;
       return;
     }
     let created = await tx.createConversation({
@@ -57724,29 +57727,62 @@ async function runAgentConversation(params) {
     await configure(tx, created.id, {
       thinkingLevel: params.thinkingLevel,
       maxTurns: params.maxTurns
-    }), await tx.appendEntry(UserEntry, created.id, {
+    }), sessionId = (await tx.doc(ProviderDoc, created.id)).sessionId, await tx.appendEntry(UserEntry, created.id, {
       model: [{ role: "user", content: params.sharedUserPrefix, timestamp: 0 }]
     }), convId = created.id;
   }, params.context), convId === void 0)
     return { status: "failed", error: "Failed to create agent conversation" };
-  params.onConversationReady?.(convId);
   let conv = await params.runtime.conversation(convId, params.context);
   if (!conv)
     return { conversationId: convId, status: "failed", error: "Failed to open agent conversation" };
-  let settled2 = await (await conv.submit({ type: "input", content: params.brief, requestId: params.requestId }, params.context)).wait(params.context), submitted = params.getResult(convId);
+  params.onConversationReady?.(convId, sessionId, () => conv.abort(params.context));
+  let preSubmitAbort = params.getAbortReason?.();
+  if (preSubmitAbort)
+    return { conversationId: convId, status: "failed", error: preSubmitAbort };
+  let settled2;
+  try {
+    settled2 = await (await conv.submit({ type: "input", content: params.brief, requestId: params.requestId }, params.context)).wait(params.context);
+  } catch (err) {
+    let submittedBeforeErr = params.getResult(convId);
+    if (submittedBeforeErr)
+      return { conversationId: convId, result: submittedBeforeErr, status: "completed" };
+    let abortReason2 = params.getAbortReason?.();
+    if (abortReason2)
+      return { conversationId: convId, status: "failed", error: abortReason2 };
+    throw err;
+  }
+  let submitted = params.getResult(convId);
   if (submitted)
     return { conversationId: convId, result: submitted, status: "completed" };
+  let abortReasonAfterRun = params.getAbortReason?.();
+  if (abortReasonAfterRun)
+    return { conversationId: convId, status: "failed", error: abortReasonAfterRun };
   if (!params.shouldAbortNudge?.() && (settled2.status === "done" || settled2.reason === "turn_limit")) {
     params.onEnterSubmitOnly?.(convId), await params.runtime.commit(async (tx) => {
       await configure(tx, convId, { maxTurns: 3 });
     }, params.context);
-    let nudgeSettled = await (await conv.submit({
-      type: "input",
-      content: `STOP reading files immediately. You have reached your inspection budget. Call the \`${params.toolName}\` tool NOW with what you have already verified (do not call any other tool).`,
-      requestId: `${params.requestId}:nudge`
-    }, params.context)).wait(params.context), afterNudge = params.getResult(convId);
+    let nudgeSettled;
+    try {
+      nudgeSettled = await (await conv.submit({
+        type: "input",
+        content: `STOP reading files immediately. You have reached your inspection budget. Keep reasoning brief (a few sentences) and call \`${params.toolName}\` immediately with concise, high-signal findings based on what you have already verified (do not call any other tool).`,
+        requestId: `${params.requestId}:nudge`
+      }, params.context)).wait(params.context);
+    } catch (err) {
+      let afterNudgeErr = params.getResult(convId);
+      if (afterNudgeErr)
+        return { conversationId: convId, result: afterNudgeErr, status: "completed" };
+      let abortReason2 = params.getAbortReason?.();
+      if (abortReason2)
+        return { conversationId: convId, status: "failed", error: abortReason2 };
+      throw err;
+    }
+    let afterNudge = params.getResult(convId);
     if (afterNudge)
       return { conversationId: convId, result: afterNudge, status: "completed" };
+    let abortReasonAfterNudge = params.getAbortReason?.();
+    if (abortReasonAfterNudge)
+      return { conversationId: convId, status: "failed", error: abortReasonAfterNudge };
     let answerId = nudgeSettled.answer ?? settled2.answer;
     if (answerId) {
       let answerText = await readAssistantEntryText(params.runtime, answerId, params.context), parsed = params.parseFallback(answerText);
@@ -57754,7 +57790,8 @@ async function runAgentConversation(params) {
         return { conversationId: convId, result: parsed, status: "fallback" };
     }
   }
-  return {
+  let finalAbortReason = params.getAbortReason?.();
+  return finalAbortReason ? { conversationId: convId, status: "failed", error: finalAbortReason } : {
     conversationId: convId,
     status: "failed",
     error: `Agent ended without calling ${params.toolName} (status=${settled2.status}, reason=${settled2.reason ?? "none"})`
@@ -57768,7 +57805,7 @@ var ReviewAbortedError = class extends Error {
 async function runAesotericReview(request2) {
   if (request2.abortSignal?.aborted)
     throw new ReviewAbortedError(request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason.message : "Review aborted before start");
-  let overallStart = Date.now(), baseEffort = request2.effort ?? DEFAULT_EFFORT, finderEffort = request2.finderEffort ?? baseEffort, verifierEffort = request2.verifierEffort ?? baseEffort, triageEffort = baseEffort, explicitFinderMaxTurns = request2.maxTurnsFinder !== void 0 ? Math.max(1, Math.floor(request2.maxTurnsFinder)) : void 0, maxTurnsVerifier = request2.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER, softWrapUpAfterTurns = request2.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = request2.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.verifierSoftWrapUpAfterTurns)) : void 0, maxTokensPerTurn = request2.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS, temperature = request2.temperature ?? DEFAULT_TEMPERATURE, topP = request2.topP ?? DEFAULT_TOP_P, streamTimeoutMs = request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, perTurnTimeoutMs = request2.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, reviewTimeoutMs = request2.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS, prewarmFallbackMs = request2.staggerMs !== void 0 ? Math.max(0, request2.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS, inlineDiffMaxChars = request2.inlineDiffMaxChars !== void 0 ? Math.max(0, request2.inlineDiffMaxChars) : DEFAULT_INLINE_DIFF_MAX_CHARS, enableTriage = request2.enableTriage ?? !0, enableMultiRollout = request2.enableMultiRollout ?? !0, enableTieBreaker = request2.enableTieBreaker ?? !0, strictZdr = request2.strictZdr ?? !1, staticCheck = request2.staticCheck ?? !1, minConfidence = Math.max(0, Math.min(100, request2.minConfidence ?? DEFAULT_MIN_CONFIDENCE)), finderConcurrency = Math.max(1, request2.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY), verifierConcurrency = Math.max(1, request2.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY), requestedLevel = request2.level ?? "auto", normalizedExtraInstructions = request2.extraInstructions?.trim() || void 0, hasOperatorInstructions = !!normalizedExtraInstructions, emitProgress = (stage, msg, extra) => {
+  let overallStart = Date.now(), baseEffort = request2.effort ?? DEFAULT_EFFORT, finderEffort = request2.finderEffort ?? baseEffort, verifierEffort = request2.verifierEffort ?? baseEffort, triageEffort = baseEffort, explicitFinderMaxTurns = request2.maxTurnsFinder !== void 0 ? Math.max(1, Math.floor(request2.maxTurnsFinder)) : void 0, maxTurnsVerifier = request2.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER, softWrapUpAfterTurns = request2.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = request2.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.verifierSoftWrapUpAfterTurns)) : void 0, maxTokensPerTurn = request2.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS, requestedSubmitOnlyMaxTokens = request2.submitOnlyMaxTokens !== void 0 && Number.isFinite(request2.submitOnlyMaxTokens) && request2.submitOnlyMaxTokens > 0 ? Math.max(1, Math.floor(request2.submitOnlyMaxTokens)) : DEFAULT_SUBMIT_ONLY_MAX_TOKENS, submitOnlyMaxTokens = Math.min(maxTokensPerTurn, requestedSubmitOnlyMaxTokens), temperature = request2.temperature ?? DEFAULT_TEMPERATURE, topP = request2.topP ?? DEFAULT_TOP_P, streamTimeoutMs = request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, perTurnTimeoutMs = request2.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, reviewTimeoutMs = request2.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS, reviewTimeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1e3)), formatGracefulTimeoutError = () => `Aborted by graceful review timeout (${reviewTimeoutSec}s)`, formatStage1CutoffError = (sec) => `Aborted by Stage 1 budget cutoff (${sec}s) to preserve Stage 2 verification`, prewarmFallbackMs = request2.staggerMs !== void 0 ? Math.max(0, request2.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS, inlineDiffMaxChars = request2.inlineDiffMaxChars !== void 0 ? Math.max(0, request2.inlineDiffMaxChars) : DEFAULT_INLINE_DIFF_MAX_CHARS, enableTriage = request2.enableTriage ?? !0, enableMultiRollout = request2.enableMultiRollout ?? !0, enableTieBreaker = request2.enableTieBreaker ?? !0, strictZdr = request2.strictZdr ?? !1, staticCheck = request2.staticCheck ?? !1, minConfidence = Math.max(0, Math.min(100, request2.minConfidence ?? DEFAULT_MIN_CONFIDENCE)), finderConcurrency = Math.max(1, request2.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY), verifierConcurrency = Math.max(1, request2.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY), requestedLevel = request2.level ?? "auto", normalizedExtraInstructions = request2.extraInstructions?.trim() || void 0, hasOperatorInstructions = !!normalizedExtraInstructions, emitProgress = (stage, msg, extra) => {
     let elapsedMs = Date.now() - overallStart, formatted = `[aesoteric-review +${(elapsedMs / 1e3).toFixed(1)}s] ${msg}`;
     if (request2.verbose && console.error(formatted), request2.onLog)
       try {
@@ -57825,7 +57862,7 @@ async function runAesotericReview(request2) {
     startedTieBreakerConversations: /* @__PURE__ */ new Map(),
     completedTieBreakers: /* @__PURE__ */ new Map(),
     tieBreakerDurationMs: 0
-  }, { models, providerId, modelId, baseUrl } = createAesotericModels({
+  }, conversationSessionIds = /* @__PURE__ */ new Map(), submitOnlySessionIds = /* @__PURE__ */ new Set(), sessionAbortSignals = /* @__PURE__ */ new Map(), { models, providerId, modelId, baseUrl } = createAesotericModels({
     baseUrl: request2.baseUrl,
     modelId: request2.modelId,
     apiKey: request2.apiKey,
@@ -57835,6 +57872,14 @@ async function runAesotericReview(request2) {
     perTurnTimeoutMs,
     strictZdr,
     abortSignal: modelAbortSignal,
+    resolveSessionOverrides: (sessionId) => {
+      let maxTokens = submitOnlySessionIds.has(sessionId) ? submitOnlyMaxTokens : void 0, abortSignal = sessionAbortSignals.get(sessionId);
+      if (!(maxTokens === void 0 && abortSignal === void 0))
+        return {
+          ...maxTokens !== void 0 ? { maxTokens } : {},
+          ...abortSignal !== void 0 ? { abortSignal } : {}
+        };
+    },
     onFirstChunk: () => {
       prewarmDone || (log("First streamed chunk received \u2014 shared KV prefix pre-warmed", "init"), resolvePrewarm());
     }
@@ -57850,37 +57895,65 @@ async function runAesotericReview(request2) {
       let meta = conversationMeta.get(conversationId), label = meta?.label ?? "Agent", stage = meta?.stage ?? "finder";
       emitProgress(stage, `${label} turn ${turn} (${toolName2})${submitOnly ? " \u2014 submit-only mode active" : softWrapUpTriggered ? " \u2014 soft wrap-up note injected" : ""}`, { agent: label, turn, toolName: toolName2 });
     }
-  }), repoRealPath = fs13.realpathSync(request2.repoPath), maybeReadTargetSnippet = (cluster) => snapshot.headMatchesWorkingTree ? readTargetSnippetForCluster(repoRealPath, cluster) : void 0, timeoutArmedAt, stage1Completed = !1, stage1WrapUpTriggered = !1, stage1WrapUpLogged = !1, activeFinderConversations = /* @__PURE__ */ new Set(), stage1WrapUpTimer, stage2Completed = !1, stage2WrapUpTriggered = !1, stage2WrapUpLogged = !1, activeVerifierConversations = /* @__PURE__ */ new Set(), stage2WrapUpTimer, triggerStage1WrapUp = () => {
+  }), repoRealPath = fs13.realpathSync(request2.repoPath), maybeReadTargetSnippet = (cluster) => snapshot.headMatchesWorkingTree ? readTargetSnippetForCluster(repoRealPath, cluster) : void 0, enterSubmitOnlyMode = (conversationId, requiredTool) => {
+    enableSubmitOnlyMode(conversationId, requiredTool);
+    let sid = conversationSessionIds.get(conversationId);
+    sid && submitOnlySessionIds.add(sid);
+  }, timeoutArmedAt, stage1Completed = !1, stage1WrapUpTriggered = !1, stage1WrapUpLogged = !1, stage1CutoffTriggered = !1, stage1CutoffSec, stage1CutoffLogged = !1, activeFinderConversations = /* @__PURE__ */ new Set(), activeFinderControllers = /* @__PURE__ */ new Map(), stage1WrapUpTimer, stage1HardCutoffTimer, stage2Completed = !1, stage2WrapUpTriggered = !1, stage2WrapUpLogged = !1, activeVerifierConversations = /* @__PURE__ */ new Set(), stage2WrapUpTimer, clearStage1Timers = () => {
+    stage1WrapUpTimer && (clearTimeout(stage1WrapUpTimer), stage1WrapUpTimer = void 0), stage1HardCutoffTimer && (clearTimeout(stage1HardCutoffTimer), stage1HardCutoffTimer = void 0);
+  }, triggerStage1WrapUp = () => {
     if (stage1Completed || isStopped())
       return;
     stage1WrapUpTriggered = !0;
     let switchedConvIds = /* @__PURE__ */ new Set();
     for (let convId of activeFinderConversations)
-      submissions.has(convId) || (enableSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
+      submissions.has(convId) || (enterSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
     for (let [lens, convId] of partialState.startedFinderConversations.entries())
-      !partialState.completedFinders.has(lens) && !submissions.has(convId) && (enableSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
+      !partialState.completedFinders.has(lens) && !submissions.has(convId) && (enterSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
     stage1WrapUpLogged || (stage1WrapUpLogged = !0, emitProgress("finder", `Stage 1 wrap-up budget reached \u2014 switching ${switchedConvIds.size > 0 ? `${switchedConvIds.size} ` : ""}active Finder(s) to submit-only mode to preserve budget for Stage 2 verification`));
-  }, armStage1WrapUpTimer = () => {
-    if (stage1WrapUpTimer || stage1Completed || stage1WrapUpTriggered || isStopped() || !Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0)
+  }, triggerStage1HardCutoff = () => {
+    if (stage1Completed || isStopped())
       return;
-    let baseline = timeoutArmedAt ?? Date.now(), remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline)), stage1WrapUpDelayMs = Math.floor(remainingMs * 0.5);
-    stage1WrapUpTimer = setTimeout(() => {
-      triggerStage1WrapUp();
-    }, stage1WrapUpDelayMs), stage1WrapUpTimer.unref?.();
+    stage1WrapUpTriggered = !0, stage1CutoffTriggered = !0;
+    let cutoffSec = Math.max(1, Math.round((Date.now() - (partialState.findersStartedAt ?? timeoutArmedAt ?? overallStart)) / 1e3));
+    stage1CutoffSec = cutoffSec;
+    let cutoffMsg = formatStage1CutoffError(cutoffSec);
+    resolvePrewarm();
+    let abortedLenses = [];
+    for (let [convId, entry2] of activeFinderControllers.entries())
+      !submissions.has(convId) && !partialState.completedFinders.has(entry2.lens) && (entry2.markAbortedByCutoff(cutoffSec), entry2.controller.abort(new Error(cutoffMsg)), entry2.abortConversation().catch(() => {
+      }), abortedLenses.push(entry2.lens));
+    stage1CutoffLogged || (stage1CutoffLogged = !0, emitProgress("finder", `Stage 1 budget cutoff (${cutoffSec}s) reached \u2014 aborting ${abortedLenses.length} straggler Finder(s)${abortedLenses.length > 0 ? ` [${abortedLenses.join(", ")}]` : ""} to preserve Stage 2 verification`));
+  }, armStage1BudgetTimers = () => {
+    if (stage1Completed || isStopped() || !Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0)
+      return;
+    let baseline = timeoutArmedAt ?? Date.now(), remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline));
+    if (!stage1WrapUpTimer && !stage1WrapUpTriggered) {
+      let stage1WrapUpDelayMs = Math.floor(remainingMs * STAGE1_WRAP_UP_BUDGET_FRACTION);
+      stage1WrapUpTimer = setTimeout(() => {
+        triggerStage1WrapUp();
+      }, stage1WrapUpDelayMs), stage1WrapUpTimer.unref?.();
+    }
+    if (!stage1HardCutoffTimer && !stage1CutoffTriggered) {
+      let stage1HardCutoffDelayMs = Math.floor(remainingMs * STAGE1_HARD_CUTOFF_BUDGET_FRACTION);
+      stage1HardCutoffTimer = setTimeout(() => {
+        triggerStage1HardCutoff();
+      }, stage1HardCutoffDelayMs), stage1HardCutoffTimer.unref?.();
+    }
   }, triggerStage2WrapUp = () => {
     if (stage2Completed || isStopped())
       return;
     stage2WrapUpTriggered = !0;
     let switchedConvIds = /* @__PURE__ */ new Set();
     for (let convId of activeVerifierConversations)
-      verifications.has(convId) || (enableSubmitOnlyMode(convId, "submit_verification"), switchedConvIds.add(convId));
+      verifications.has(convId) || (enterSubmitOnlyMode(convId, "submit_verification"), switchedConvIds.add(convId));
     for (let [clusterId, convId] of partialState.startedVerifierConversations.entries())
-      !partialState.completedVerifiers.has(clusterId) && !verifications.has(convId) && (enableSubmitOnlyMode(convId, "submit_verification"), switchedConvIds.add(convId));
+      !partialState.completedVerifiers.has(clusterId) && !verifications.has(convId) && (enterSubmitOnlyMode(convId, "submit_verification"), switchedConvIds.add(convId));
     stage2WrapUpLogged || (stage2WrapUpLogged = !0, emitProgress("verifier", `Stage 2 wrap-up budget reached \u2014 switching ${switchedConvIds.size} active Verifier(s) to submit-only mode to finish before soft timeout`));
   }, armStage2WrapUpTimer = () => {
     if (stage2WrapUpTimer || stage2Completed || stage2WrapUpTriggered || isStopped() || !Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0)
       return;
-    let baseline = timeoutArmedAt ?? Date.now(), remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline)), stage2WrapUpDelayMs = Math.floor(remainingMs * 0.75);
+    let baseline = timeoutArmedAt ?? Date.now(), remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline)), stage2WrapUpDelayMs = Math.floor(remainingMs * STAGE2_WRAP_UP_BUDGET_FRACTION);
     stage2WrapUpTimer = setTimeout(() => {
       triggerStage2WrapUp();
     }, stage2WrapUpDelayMs), stage2WrapUpTimer.unref?.();
@@ -57903,11 +57976,12 @@ async function runAesotericReview(request2) {
           toolName: "submit_triage",
           getResult: (convId) => triageSubmissions.get(convId),
           parseFallback: tryParseFallbackTriageJson,
-          onConversationReady: (convId) => {
-            partialState.triageConversationId = convId, conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" }), registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
+          onConversationReady: (convId, sessionId) => {
+            sessionId && conversationSessionIds.set(convId, sessionId), partialState.triageConversationId = convId, conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" }), registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
           },
-          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_triage"),
+          onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
+          getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
           context
         }), durationMs = Date.now() - startedAt;
         emitProgress("triage", `Stage 0 Triage ${runRes.status} in ${(durationMs / 1e3).toFixed(1)}s${runRes.result ? ` (level=${runRes.result.review_level}, highRisk=${runRes.result.is_high_risk}, specialists=${runRes.result.specialists.length})` : ""}${runRes.error ? ` \u2014 ${runRes.error}` : ""}`, { agent: "Triage (Stage 0)" });
@@ -57935,6 +58009,17 @@ async function runAesotericReview(request2) {
           })
         ]);
         let agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        if (stage1CutoffTriggered && !stage1Completed && !isStopped()) {
+          let cutoffMsg = formatStage1CutoffError(stage1CutoffSec ?? 1), skippedResult = {
+            lens: task.input.lens,
+            findings: [],
+            durationMs: 0,
+            status: "failed",
+            error: cutoffMsg
+          };
+          partialState.completedFinders.set(task.input.lens, skippedResult), emitProgress("finder", `${agentLabel} failed in 0.0s (0 candidate(s)) \u2014 ${cutoffMsg}`, { agent: agentLabel }), await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: skippedResult } }), context);
+          return;
+        }
         if (stage1WrapUpTriggered && !stage1Completed && !isStopped()) {
           let skippedResult = {
             lens: task.input.lens,
@@ -57948,7 +58033,7 @@ async function runAesotericReview(request2) {
         }
         let startedAt = Date.now();
         emitProgress("finder", `${agentLabel} started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`, { agent: agentLabel });
-        let runRes, finderConvId;
+        let finderAbortController = new AbortController(), finderAbortedByCutoffSec, runRes, finderConvId, finderSessionId;
         try {
           runRes = await runAgentConversation({
             runtime,
@@ -57961,15 +58046,31 @@ async function runAesotericReview(request2) {
             toolName: "submit_findings",
             getResult: (convId) => submissions.get(convId),
             parseFallback: tryParseFallbackJson,
-            onConversationReady: (convId) => {
-              finderConvId = convId, partialState.startedFinderConversations.set(task.input.lens, convId), activeFinderConversations.add(convId), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId);
+            onConversationReady: (convId, sessionId, abortConversation) => {
+              if (finderConvId = convId, finderSessionId = sessionId || void 0, sessionId && (conversationSessionIds.set(convId, sessionId), sessionAbortSignals.set(sessionId, finderAbortController.signal)), partialState.startedFinderConversations.set(task.input.lens, convId), activeFinderConversations.add(convId), activeFinderControllers.set(convId, {
+                lens: task.input.lens,
+                controller: finderAbortController,
+                abortConversation,
+                markAbortedByCutoff: (sec) => {
+                  finderAbortedByCutoffSec = sec;
+                }
+              }), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId), stage1CutoffTriggered && !stage1Completed && !isStopped()) {
+                let sec = stage1CutoffSec ?? 1;
+                finderAbortedByCutoffSec = sec, finderAbortController.abort(new Error(formatStage1CutoffError(sec)));
+              } else stage1WrapUpTriggered && !stage1Completed && !isStopped() && enterSubmitOnlyMode(convId, "submit_findings");
             },
-            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_findings"),
-            shouldAbortNudge: isStopped,
+            onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_findings"),
+            shouldAbortNudge: () => isStopped() || stage1CutoffTriggered || finderAbortedByCutoffSec !== void 0,
+            getAbortReason: () => {
+              if (timedOut)
+                return formatGracefulTimeoutError();
+              if (finderAbortedByCutoffSec !== void 0)
+                return formatStage1CutoffError(finderAbortedByCutoffSec);
+            },
             context
           });
         } finally {
-          finderConvId !== void 0 && activeFinderConversations.delete(finderConvId), task.input.isPrewarmLeader && resolvePrewarm();
+          finderConvId !== void 0 && (activeFinderConversations.delete(finderConvId), activeFinderControllers.delete(finderConvId)), finderSessionId && sessionAbortSignals.delete(finderSessionId), task.input.isPrewarmLeader && resolvePrewarm();
         }
         let durationMs = Date.now() - startedAt, candidateFindings = (runRes.result?.findings ?? []).map((f) => ({
           ...f,
@@ -58009,11 +58110,12 @@ async function runAesotericReview(request2) {
             toolName: "submit_verification",
             getResult: (convId) => verifications.get(convId),
             parseFallback: tryParseFallbackVerificationJson,
-            onConversationReady: (convId) => {
-              verifierConvId = convId, partialState.startedVerifierConversations.set(cluster.clusterId, convId), activeVerifierConversations.add(convId), conversationMeta.set(convId, { stage: "verifier", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary), stage2WrapUpTriggered && !stage2Completed && !isStopped() && enableSubmitOnlyMode(convId, "submit_verification");
+            onConversationReady: (convId, sessionId) => {
+              verifierConvId = convId, sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedVerifierConversations.set(cluster.clusterId, convId), activeVerifierConversations.add(convId), conversationMeta.set(convId, { stage: "verifier", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary), stage2WrapUpTriggered && !stage2Completed && !isStopped() && enterSubmitOnlyMode(convId, "submit_verification");
             },
-            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
+            onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
             shouldAbortNudge: isStopped,
+            getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
             context
           });
         } finally {
@@ -58052,11 +58154,12 @@ async function runAesotericReview(request2) {
           toolName: "submit_verification",
           getResult: (convId) => verifications.get(convId),
           parseFallback: tryParseFallbackVerificationJson,
-          onConversationReady: (convId) => {
-            partialState.startedTieBreakerConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary);
+          onConversationReady: (convId, sessionId) => {
+            sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedTieBreakerConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary);
           },
-          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
+          onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
+          getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
           context
         }), durationMs = Date.now() - startedAt;
         emitProgress("tie_breaker", `${agentLabel} ${runRes.status} in ${(durationMs / 1e3).toFixed(1)}s${runRes.result ? ` (decision=${runRes.result.decision}, confidence=${runRes.result.confidence})` : ""}${runRes.error ? ` \u2014 ${runRes.error}` : ""}`, { agent: agentLabel });
@@ -58104,7 +58207,7 @@ async function runAesotericReview(request2) {
           reviewLevelReason: task.input.fallbackLevelReason,
           specialistsCount: finderLaunchSpecs.length
         }, findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
-        partialState.triageStatus = triageCtx.triageStatus, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1WrapUpTimer(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
+        partialState.triageStatus = triageCtx.triageStatus, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1BudgetTimers(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length), usePrewarmBarrier = !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         await runtime.commit(async (tx) => {
           let activeTaskIds = [], activeFinderIndices = [];
@@ -58180,7 +58283,7 @@ async function runAesotericReview(request2) {
             specialistsCount: task.input.fallbackFinderSpecs.length
           }, finderLaunchSpecs = task.input.fallbackFinderSpecs, usePrewarmBarrier = !prewarmDone && !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         let findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
-        partialState.triageResult = triageCtx.triageResult, partialState.triageStatus = triageCtx.triageStatus, partialState.triageDurationMs = triageCtx.triageDurationMs, partialState.triageRationale = triageCtx.triageRationale, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1WrapUpTimer(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
+        partialState.triageResult = triageCtx.triageResult, partialState.triageStatus = triageCtx.triageStatus, partialState.triageDurationMs = triageCtx.triageDurationMs, partialState.triageRationale = triageCtx.triageRationale, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1BudgetTimers(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length);
         await runtime.commit(async (tx) => {
           let activeTaskIds = [], activeFinderIndices = [];
@@ -58231,7 +58334,7 @@ async function runAesotericReview(request2) {
           await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
           return;
         }
-        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && !stage1WrapUpTriggered) {
+        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && !stage1WrapUpTriggered && !stage1CutoffTriggered) {
           let finderMaxTurns = resolveFinderMaxTurns(cp2.triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), batchEnd = Math.min(cp2.nextIndex + task.input.finderConcurrency, cp2.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             let activeTaskIds = [], activeFinderIndices = [];
@@ -58266,7 +58369,7 @@ async function runAesotericReview(request2) {
           }, context);
           return;
         }
-        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && stage1WrapUpTriggered) {
+        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && (stage1WrapUpTriggered || stage1CutoffTriggered)) {
           let skippedLenses = [];
           for (let i = cp2.nextIndex; i < cp2.finderLaunchSpecs.length; i++) {
             let spec = cp2.finderLaunchSpecs[i], skippedResult = {
@@ -58280,7 +58383,7 @@ async function runAesotericReview(request2) {
           }
           emitProgress("finder", `Stage 1 wrap-up budget reached \u2014 skipping ${skippedLenses.length} unstarted Finder(s) [${skippedLenses.join(", ")}] to preserve budget for Stage 2 verification`);
         }
-        stage1Completed = !0, stage1WrapUpTimer && (clearTimeout(stage1WrapUpTimer), stage1WrapUpTimer = void 0);
+        stage1Completed = !0, clearStage1Timers();
         let findersDurationMs = Date.now() - cp2.findersStartedAt, finderResults = completedFinderResults, allCandidates = finderResults.flatMap((r) => r.findings), clusters = prioritizeCandidateClusters(clusterCandidates(allCandidates));
         if (partialState.findersDurationMs = findersDurationMs, partialState.clusters = clusters, emitProgress("finder", `Stage 1 Finders finished in ${(findersDurationMs / 1e3).toFixed(1)}s \u2014 ${allCandidates.length} raw candidate(s) clustered into ${clusters.length} cluster(s)`), clusters.length === 0) {
           let output = {
@@ -58607,12 +58710,12 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
       prewarmFallbackMs,
       reviewRunId
     }, { ownership: { kind: "conversation" } }), context), timer = setTimeout(() => {
-      timedOut = !0, emitProgress("timeout", `Review reached graceful soft-timeout (${(reviewTimeoutMs / 1e3).toFixed(1)}s) \u2014 aborting pending turns and synthesizing partial findings`), softTimeoutController.abort(new Error(`Review reached graceful soft-timeout (${reviewTimeoutMs}ms)`)), harness.abortTask(orchestratorId, context).catch(() => {
+      timedOut = !0, clearStage1Timers(), stage2WrapUpTimer && (clearTimeout(stage2WrapUpTimer), stage2WrapUpTimer = void 0), resolvePrewarm(), emitProgress("timeout", `Review reached graceful soft-timeout (${(reviewTimeoutMs / 1e3).toFixed(1)}s) \u2014 aborting pending turns and synthesizing partial findings`), softTimeoutController.abort(new Error(`Review reached graceful soft-timeout (${reviewTimeoutMs}ms)`)), harness.abortTask(orchestratorId, context).catch(() => {
       });
     }, reviewTimeoutMs);
     timer.unref?.();
     let onExternalAbort = () => {
-      externallyAborted = !0, emitProgress("abort", "External abort signal received \u2014 aborting orchestrator task bottom-up"), harness.abortTask(orchestratorId, context).catch(() => {
+      externallyAborted = !0, clearStage1Timers(), stage2WrapUpTimer && (clearTimeout(stage2WrapUpTimer), stage2WrapUpTimer = void 0), resolvePrewarm(), emitProgress("abort", "External abort signal received \u2014 aborting orchestrator task bottom-up"), harness.abortTask(orchestratorId, context).catch(() => {
       });
     };
     request2.abortSignal && (request2.abortSignal.aborted ? onExternalAbort() : request2.abortSignal.addEventListener("abort", onExternalAbort, { once: !0 }));
@@ -58620,7 +58723,7 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
     try {
       settled2 = await harness.waitForTask(orchestratorId, context);
     } finally {
-      clearTimeout(timer), stage1WrapUpTimer && (clearTimeout(stage1WrapUpTimer), stage1WrapUpTimer = void 0), stage2WrapUpTimer && (clearTimeout(stage2WrapUpTimer), stage2WrapUpTimer = void 0), request2.abortSignal && request2.abortSignal.removeEventListener("abort", onExternalAbort);
+      clearTimeout(timer), clearStage1Timers(), stage2WrapUpTimer && (clearTimeout(stage2WrapUpTimer), stage2WrapUpTimer = void 0), request2.abortSignal && request2.abortSignal.removeEventListener("abort", onExternalAbort);
     }
     let orch, timedOutPartial = !1;
     if (settled2.state.outcome.status !== "completed") {

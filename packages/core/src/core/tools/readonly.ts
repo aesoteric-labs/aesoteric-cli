@@ -553,20 +553,20 @@ export const TRIAGE_INLINE_ONLY_ERROR =
 export function formatSubmitOnlyExplorationError(requiredTool: ReviewTerminalToolName): string {
   switch (requiredTool) {
     case "submit_triage":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
     case "submit_verification":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_verification` immediately with concise, high-signal findings (keep/drop decision, confidence 0-100, and code-backed reason).";
     case "submit_findings":
-      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_findings` immediately with what you have already verified (or an empty findings array if none).";
+      return "Investigation budget exhausted. Exploration tools are now disabled. Keep reasoning brief (a few sentences) and call `submit_findings` immediately with concise, high-signal findings you have already verified (or an empty findings array if none).";
   }
 }
 
 export function formatFinderSoftWrapUpNote(completedTurns: number): string {
-  return `[Review Pacing] You have completed ${completedTurns} investigation turns. Finish verifying your active hypotheses on the PR's changed code and call submit_findings as soon as you are ready; avoid drifting into unrelated modules.`;
+  return `[Review Pacing] You have completed ${completedTurns} investigation turns. Keep reasoning brief (a few sentences) and call submit_findings immediately with concise, high-signal findings as soon as your active hypotheses are verified; avoid drifting into unrelated modules.`;
 }
 
 export function formatVerifierSoftWrapUpNote(completedTurns: number): string {
-  return `[Review Pacing] You have completed ${completedTurns} verification turns. Call submit_verification immediately with your keep/drop decision, calibrated confidence (0-100), and code-backed reason — avoid drifting into unrelated modules.`;
+  return `[Review Pacing] You have completed ${completedTurns} verification turns. Keep reasoning brief (a few sentences) and call submit_verification immediately with your concise keep/drop decision, calibrated confidence (0-100), and code-backed reason — avoid drifting into unrelated modules.`;
 }
 
 export interface ReviewExtensionBundle {

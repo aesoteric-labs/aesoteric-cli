@@ -1,6 +1,6 @@
 {
   "name": "@aesoteric/action",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Open-source GitHub Action wrapper for Aesoteric multi-agent code review and GitHub automation (review, agent, @aesoteric tag modes) built on @aesoteric/core",
   "type": "module",
   "license": "MIT",
@@ -32,6 +32,6 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@aesoteric/core": "1.0.3"
+    "@aesoteric/core": "1.0.4"
   }
 }
