@@ -54931,11 +54931,11 @@ init_scan();
 // ../core/dist/core/runtime/models.js
 var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_CONTEXT_WINDOW = 1048576;
 var DEFAULT_STREAM_TIMEOUT_MS = 3e5, DEFAULT_PER_TURN_TIMEOUT_MS = 12e5, DEFAULT_REVIEW_TIMEOUT_MS = 24e5, DEFAULT_PREWARM_FALLBACK_MS = 3e4, DEFAULT_EFFORT = "high";
-var DEFAULT_MAX_TURNS_FINDER = 14, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
-  quick: 8,
-  standard: 14,
-  deep: 20
-}, DEFAULT_MAX_TURNS_VERIFIER = 10, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 6, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 3;
+var DEFAULT_MAX_TURNS_FINDER = 7, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
+  quick: 5,
+  standard: 7,
+  deep: 9
+}, DEFAULT_MAX_TURNS_VERIFIER = 6, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 4, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 3;
 function resolveFinderMaxTurns(level, explicitMaxTurns) {
   return explicitMaxTurns !== void 0 ? Math.max(1, Math.floor(explicitMaxTurns)) : DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level] ?? DEFAULT_MAX_TURNS_FINDER;
 }
@@ -56295,14 +56295,34 @@ function validateVerifierCandidateAccounting(payload, expectedCandidateCount) {
   };
 }
 var TRIAGE_INLINE_ONLY_ERROR = "Triage with an inline diff must not browse files \u2014 call submit_triage directly using the inline diff above.";
+function formatSubmitOnlyExplorationError(requiredTool) {
+  switch (requiredTool) {
+    case "submit_triage":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
+    case "submit_verification":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.";
+    case "submit_findings":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_findings` immediately with what you have already verified (or an empty findings array if none).";
+  }
+}
 function formatFinderSoftWrapUpNote(completedTurns) {
   return `[Review Pacing] You have completed ${completedTurns} investigation turns. Finish verifying your active hypotheses on the PR's changed code and call submit_findings as soon as you are ready; avoid drifting into unrelated modules.`;
 }
 function createReviewExtension(params) {
-  let repoRealPath = fs11.realpathSync(params.repoPath), defaultBase = assertSafeGitRef(params.baseSha, "baseSha"), defaultHead = assertSafeGitRef(params.headSha, "headSha"), softWrapUpAfterTurns = params.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, triageSubmissions = /* @__PURE__ */ new Map(), submissions = /* @__PURE__ */ new Map(), verifications = /* @__PURE__ */ new Map(), triageConversations = /* @__PURE__ */ new Set(), triageInlineOnly = /* @__PURE__ */ new Set(), finderConversations = /* @__PURE__ */ new Set(), candidateVerifierFallbacks = /* @__PURE__ */ new Map(), verifierCandidateCounts = /* @__PURE__ */ new Map(), registerTriageConversation = (conversationId, options) => {
+  let repoRealPath = fs11.realpathSync(params.repoPath), defaultBase = assertSafeGitRef(params.baseSha, "baseSha"), defaultHead = assertSafeGitRef(params.headSha, "headSha"), softWrapUpAfterTurns = params.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, triageSubmissions = /* @__PURE__ */ new Map(), submissions = /* @__PURE__ */ new Map(), verifications = /* @__PURE__ */ new Map(), triageConversations = /* @__PURE__ */ new Set(), triageInlineOnly = /* @__PURE__ */ new Set(), submitOnlyConversations = /* @__PURE__ */ new Map(), finderConversations = /* @__PURE__ */ new Set(), candidateVerifierFallbacks = /* @__PURE__ */ new Map(), verifierCandidateCounts = /* @__PURE__ */ new Map(), registerTriageConversation = (conversationId, options) => {
     triageConversations.add(conversationId), options?.inlineOnly && triageInlineOnly.add(conversationId);
-  }, guardTriageInlineOnly = (api) => {
-    if (api?.conversationId !== void 0 && triageInlineOnly.has(api.conversationId))
+  }, enableSubmitOnlyMode = (conversationId, requiredTool) => {
+    submitOnlyConversations.set(conversationId, requiredTool);
+  }, guardExplorationTool = (api) => {
+    if (api?.conversationId === void 0)
+      return;
+    let requiredTool = submitOnlyConversations.get(api.conversationId);
+    if (requiredTool)
+      return {
+        output: [{ type: "text", text: formatSubmitOnlyExplorationError(requiredTool) }],
+        isError: !0
+      };
+    if (triageInlineOnly.has(api.conversationId))
       return {
         output: [{ type: "text", text: TRIAGE_INLINE_ONLY_ERROR }],
         isError: !0
@@ -56323,7 +56343,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let target = resolveConfinedPath(repoRealPath, args.path), stat2 = fs11.statSync(target);
@@ -56370,7 +56390,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let target = args.path ? resolveConfinedPath(repoRealPath, args.path) : repoRealPath, maxResults = Math.min(100, Math.max(1, args.max_results ?? 40)), rgArgs = [
@@ -56417,7 +56437,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let symbolName = args.symbol.trim();
@@ -56473,7 +56493,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let rootDir = resolveConfinedPath(repoRealPath, args.path ?? ".");
@@ -56521,7 +56541,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let base = args.base_ref ? assertSafeGitRef(args.base_ref, "base_ref") : defaultBase, head = args.head_ref ? assertSafeGitRef(args.head_ref, "head_ref") : defaultHead, ctxLines = Math.min(25, Math.max(0, args.context_lines ?? 5)), diffSpec = head === "WORKTREE" ? base : `${base}..${head}`, gitArgs = ["diff", "--no-ext-diff", "--no-textconv", `-U${ctxLines}`, diffSpec];
@@ -56542,7 +56562,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let rev = assertSafeGitRef(args.rev, "rev"), spec = rev;
@@ -56564,7 +56584,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let rev = args.rev ? assertSafeGitRef(args.rev, "rev") : defaultHead === "WORKTREE" ? "HEAD" : defaultHead, gitArgs = ["log", "--no-textconv", `--max-count=${Math.min(50, Math.max(1, args.limit ?? 15))}`, "--format=%h %cs %an: %s", rev];
@@ -56587,7 +56607,7 @@ function createReviewExtension(params) {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      let blocked = guardTriageInlineOnly(api);
+      let blocked = guardExplorationTool(api);
       if (blocked)
         return blocked;
       let relPath = args.path.trim();
@@ -56624,7 +56644,10 @@ function createReviewExtension(params) {
       limit: opt(int({ minimum: 1, maximum: 100, description: "Max review threads/comments to return (default 30, max 100)" }))
     }),
     replay: "safe",
-    execute: async (args) => {
+    execute: async (args, api) => {
+      let blocked = guardExplorationTool(api);
+      if (blocked)
+        return blocked;
       if (!params.githubContext)
         return { output: [{ type: "text", text: "GitHub API context unavailable in local CLI mode" }] };
       try {
@@ -56656,7 +56679,10 @@ function createReviewExtension(params) {
       }))
     }),
     replay: "safe",
-    execute: async (args) => {
+    execute: async (args, api) => {
+      let blocked = guardExplorationTool(api);
+      if (blocked)
+        return blocked;
       if (!params.githubContext)
         return { output: [{ type: "text", text: "GitHub API context unavailable in local CLI mode" }] };
       try {
@@ -56839,7 +56865,7 @@ function createReviewExtension(params) {
     }
   }, finderSoftWrapUpHook = hook(ToolTask, {
     afterTool: async (call, result, api, context) => {
-      let isFinder = finderConversations.has(api.conversationId), isTriage = triageConversations.has(api.conversationId), isVerifier = candidateVerifierFallbacks.has(api.conversationId) || verifierCandidateCounts.has(api.conversationId), role = isFinder ? "finder" : isTriage ? "triage" : isVerifier ? "verifier" : void 0, needsWrapUpCheck = softWrapUpAfterTurns > 0 && isFinder && call.name !== "submit_findings" && !result.control?.terminate, needsProgressCallback = !!(params.onTurnProgress && role);
+      let isFinder = finderConversations.has(api.conversationId), isTriage = triageConversations.has(api.conversationId), isVerifier = candidateVerifierFallbacks.has(api.conversationId) || verifierCandidateCounts.has(api.conversationId), role = isFinder ? "finder" : isTriage ? "triage" : isVerifier ? "verifier" : void 0, isSubmitOnly = submitOnlyConversations.has(api.conversationId), isTerminating = !!result.control?.terminate, needsWrapUpCheck = softWrapUpAfterTurns > 0 && isFinder && !isSubmitOnly && call.name !== "submit_findings" && !isTerminating, needsProgressCallback = !!(params.onTurnProgress && role);
       if (!needsWrapUpCheck && !needsProgressCallback)
         return;
       let live = await api.snapshot(LiveDoc, api.conversationId, context), completedTurns = live?.run?.turns ?? 0, lastSlot = live?.tools?.[live.tools.length - 1];
@@ -56853,7 +56879,8 @@ function createReviewExtension(params) {
             role,
             turn: completedTurns,
             toolName: call.name,
-            softWrapUpTriggered
+            softWrapUpTriggered,
+            submitOnly: isSubmitOnly && !isTerminating
           });
         } catch {
         }
@@ -56900,7 +56927,8 @@ function createReviewExtension(params) {
     registerTriageConversation,
     registerFinderConversation,
     registerCandidateVerifierConversation,
-    registerVerifierConversation
+    registerVerifierConversation,
+    enableSubmitOnlyMode
   };
 }
 
@@ -57598,7 +57626,7 @@ async function runAgentConversation(params) {
   if (submitted)
     return { conversationId: convId, result: submitted, status: "completed" };
   if (!params.shouldAbortNudge?.() && (settled2.status === "done" || settled2.reason === "turn_limit")) {
-    await params.runtime.commit(async (tx) => {
+    params.onEnterSubmitOnly?.(convId), await params.runtime.commit(async (tx) => {
       await configure(tx, convId, { maxTurns: 3 });
     }, params.context);
     let nudgeSettled = await (await conv.submit({
@@ -57699,18 +57727,35 @@ async function runAesotericReview(request2) {
     onFirstChunk: () => {
       prewarmDone || (log("First streamed chunk received \u2014 shared KV prefix pre-warmed", "init"), resolvePrewarm());
     }
-  }), { extension: toolsExt, triageSubmissions, submissions, verifications, registerTriageConversation, registerFinderConversation, registerCandidateVerifierConversation } = createReviewExtension({
+  }), { extension: toolsExt, triageSubmissions, submissions, verifications, registerTriageConversation, registerFinderConversation, registerCandidateVerifierConversation, enableSubmitOnlyMode } = createReviewExtension({
     repoPath: request2.repoPath,
     baseSha: snapshot.baseSha,
     headSha: snapshot.headSha,
     sharedSystemPrompt,
     githubContext: request2.githubContext,
     softWrapUpAfterTurns,
-    onTurnProgress: ({ conversationId, turn, toolName: toolName2, softWrapUpTriggered }) => {
+    onTurnProgress: ({ conversationId, turn, toolName: toolName2, softWrapUpTriggered, submitOnly }) => {
       let meta = conversationMeta.get(conversationId), label = meta?.label ?? "Agent", stage = meta?.stage ?? "finder";
-      emitProgress(stage, `${label} turn ${turn} (${toolName2})${softWrapUpTriggered ? " \u2014 soft wrap-up note injected" : ""}`, { agent: label, turn, toolName: toolName2 });
+      emitProgress(stage, `${label} turn ${turn} (${toolName2})${submitOnly ? " \u2014 submit-only mode active" : softWrapUpTriggered ? " \u2014 soft wrap-up note injected" : ""}`, { agent: label, turn, toolName: toolName2 });
     }
-  }), TriageTask = defineTask({
+  }), timeoutArmedAt, stage1Completed = !1, stage1WrapUpTriggered = !1, stage1WrapUpLogged = !1, activeFinderConversations = /* @__PURE__ */ new Set(), stage1WrapUpTimer, triggerStage1WrapUp = () => {
+    if (stage1Completed || isStopped())
+      return;
+    stage1WrapUpTriggered = !0;
+    let switchedConvIds = /* @__PURE__ */ new Set();
+    for (let convId of activeFinderConversations)
+      submissions.has(convId) || (enableSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
+    for (let [lens, convId] of partialState.startedFinderConversations.entries())
+      !partialState.completedFinders.has(lens) && !submissions.has(convId) && (enableSubmitOnlyMode(convId, "submit_findings"), switchedConvIds.add(convId));
+    stage1WrapUpLogged || (stage1WrapUpLogged = !0, emitProgress("finder", `Stage 1 wrap-up budget reached \u2014 switching ${switchedConvIds.size > 0 ? `${switchedConvIds.size} ` : ""}active Finder(s) to submit-only mode to preserve budget for Stage 2 verification`));
+  }, armStage1WrapUpTimer = () => {
+    if (stage1WrapUpTimer || stage1Completed || stage1WrapUpTriggered || isStopped() || !Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0)
+      return;
+    let baseline = timeoutArmedAt ?? Date.now(), remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline)), stage1WrapUpDelayMs = Math.floor(remainingMs * 0.6);
+    stage1WrapUpTimer = setTimeout(() => {
+      triggerStage1WrapUp();
+    }, stage1WrapUpDelayMs), stage1WrapUpTimer.unref?.();
+  }, TriageTask = defineTask({
     name: "aesoteric.triage",
     version: 1,
     initial: () => ({ phase: "run" }),
@@ -57732,6 +57777,7 @@ async function runAesotericReview(request2) {
           onConversationReady: (convId) => {
             partialState.triageConversationId = convId, conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" }), registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
           context
         }), durationMs = Date.now() - startedAt;
@@ -57759,9 +57805,21 @@ async function runAesotericReview(request2) {
             setTimeout(resolve3, task.input.prewarmFallbackMs).unref?.();
           })
         ]);
-        let startedAt = Date.now(), agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        let agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        if (stage1WrapUpTriggered && !stage1Completed && !isStopped()) {
+          let skippedResult = {
+            lens: task.input.lens,
+            findings: [],
+            durationMs: 0,
+            status: "failed",
+            error: "Skipped: Stage 1 wrap-up budget reached before launch"
+          };
+          partialState.completedFinders.set(task.input.lens, skippedResult), emitProgress("finder", `${agentLabel} skipped \u2014 Stage 1 wrap-up budget reached before launch`, { agent: agentLabel }), await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: skippedResult } }), context);
+          return;
+        }
+        let startedAt = Date.now();
         emitProgress("finder", `${agentLabel} started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`, { agent: agentLabel });
-        let runRes;
+        let runRes, finderConvId;
         try {
           runRes = await runAgentConversation({
             runtime,
@@ -57775,13 +57833,14 @@ async function runAesotericReview(request2) {
             getResult: (convId) => submissions.get(convId),
             parseFallback: tryParseFallbackJson,
             onConversationReady: (convId) => {
-              partialState.startedFinderConversations.set(task.input.lens, convId), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId);
+              finderConvId = convId, partialState.startedFinderConversations.set(task.input.lens, convId), activeFinderConversations.add(convId), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId);
             },
+            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_findings"),
             shouldAbortNudge: isStopped,
             context
           });
         } finally {
-          task.input.isPrewarmLeader && resolvePrewarm();
+          finderConvId !== void 0 && activeFinderConversations.delete(finderConvId), task.input.isPrewarmLeader && resolvePrewarm();
         }
         let durationMs = Date.now() - startedAt, candidateFindings = (runRes.result?.findings ?? []).map((f) => ({
           ...f,
@@ -57822,6 +57881,7 @@ async function runAesotericReview(request2) {
           onConversationReady: (convId) => {
             partialState.startedVerifierConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "verifier", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary);
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           context
         }), durationMs = Date.now() - startedAt;
@@ -57860,6 +57920,7 @@ async function runAesotericReview(request2) {
           onConversationReady: (convId) => {
             partialState.startedTieBreakerConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary);
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           context
         }), durationMs = Date.now() - startedAt;
@@ -57908,7 +57969,7 @@ async function runAesotericReview(request2) {
           reviewLevelReason: task.input.fallbackLevelReason,
           specialistsCount: finderLaunchSpecs.length
         }, findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
-        partialState.triageStatus = triageCtx.triageStatus, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
+        partialState.triageStatus = triageCtx.triageStatus, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1WrapUpTimer(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length), usePrewarmBarrier = !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         await runtime.commit(async (tx) => {
           let activeTaskIds = [], activeFinderIndices = [];
@@ -57984,7 +58045,7 @@ async function runAesotericReview(request2) {
             specialistsCount: task.input.fallbackFinderSpecs.length
           }, finderLaunchSpecs = task.input.fallbackFinderSpecs, usePrewarmBarrier = !prewarmDone && !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         let findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
-        partialState.triageResult = triageCtx.triageResult, partialState.triageStatus = triageCtx.triageStatus, partialState.triageDurationMs = triageCtx.triageDurationMs, partialState.triageRationale = triageCtx.triageRationale, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
+        partialState.triageResult = triageCtx.triageResult, partialState.triageStatus = triageCtx.triageStatus, partialState.triageDurationMs = triageCtx.triageDurationMs, partialState.triageRationale = triageCtx.triageRationale, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1WrapUpTimer(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length);
         await runtime.commit(async (tx) => {
           let activeTaskIds = [], activeFinderIndices = [];
@@ -58035,7 +58096,7 @@ async function runAesotericReview(request2) {
           await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
           return;
         }
-        if (cp2.nextIndex < cp2.finderLaunchSpecs.length) {
+        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && !stage1WrapUpTriggered) {
           let finderMaxTurns = resolveFinderMaxTurns(cp2.triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), batchEnd = Math.min(cp2.nextIndex + task.input.finderConcurrency, cp2.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             let activeTaskIds = [], activeFinderIndices = [];
@@ -58070,6 +58131,21 @@ async function runAesotericReview(request2) {
           }, context);
           return;
         }
+        if (cp2.nextIndex < cp2.finderLaunchSpecs.length && stage1WrapUpTriggered) {
+          let skippedLenses = [];
+          for (let i = cp2.nextIndex; i < cp2.finderLaunchSpecs.length; i++) {
+            let spec = cp2.finderLaunchSpecs[i], skippedResult = {
+              lens: spec.lens,
+              findings: [],
+              durationMs: 0,
+              status: "failed",
+              error: "Skipped: Stage 1 wrap-up budget reached before launch"
+            };
+            partialState.completedFinders.set(spec.lens, skippedResult), completedFinderResults.push(skippedResult), skippedLenses.push(spec.lens);
+          }
+          emitProgress("finder", `Stage 1 wrap-up budget reached \u2014 skipping ${skippedLenses.length} unstarted Finder(s) [${skippedLenses.join(", ")}] to preserve budget for Stage 2 verification`);
+        }
+        stage1Completed = !0, stage1WrapUpTimer && (clearTimeout(stage1WrapUpTimer), stage1WrapUpTimer = void 0);
         let findersDurationMs = Date.now() - cp2.findersStartedAt, finderResults = completedFinderResults, allCandidates = finderResults.flatMap((r) => r.findings), clusters = clusterCandidates(allCandidates);
         if (partialState.findersDurationMs = findersDurationMs, partialState.clusters = clusters, emitProgress("finder", `Stage 1 Finders finished in ${(findersDurationMs / 1e3).toFixed(1)}s \u2014 ${allCandidates.length} raw candidate(s) clustered into ${clusters.length} cluster(s)`), clusters.length === 0) {
           let output = {
@@ -58321,7 +58397,9 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
     })), triageBrief = buildTriagePrompt(snapshot, requestedLevel, deterministicLevel, {
       diffInlined,
       hasOperatorInstructions
-    }), triageMaxTurns = diffInlined ? DEFAULT_MAX_TURNS_TRIAGE_INLINE : DEFAULT_MAX_TURNS_TRIAGE, orchestratorId = await root.commit((tx) => tx.createTask(ReviewOrchestratorTask, {
+    }), triageMaxTurns = diffInlined ? DEFAULT_MAX_TURNS_TRIAGE_INLINE : DEFAULT_MAX_TURNS_TRIAGE;
+    timeoutArmedAt = Date.now();
+    let orchestratorId = await root.commit((tx) => tx.createTask(ReviewOrchestratorTask, {
       enableTriage,
       enableMultiRollout,
       enableTieBreaker,
@@ -58359,7 +58437,7 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
     try {
       settled2 = await harness.waitForTask(orchestratorId, context);
     } finally {
-      clearTimeout(timer), request2.abortSignal && request2.abortSignal.removeEventListener("abort", onExternalAbort);
+      clearTimeout(timer), stage1WrapUpTimer && (clearTimeout(stage1WrapUpTimer), stage1WrapUpTimer = void 0), request2.abortSignal && request2.abortSignal.removeEventListener("abort", onExternalAbort);
     }
     let orch, timedOutPartial = !1;
     if (settled2.state.outcome.status !== "completed") {

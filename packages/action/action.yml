@@ -98,7 +98,7 @@ inputs:
     required: false
     default: ""
   max_turns:
-    description: "Optional maximum LLM turns override. Defaults to per-level Finder caps in review mode (quick: 8, standard: 14, deep: 20) and 40 in agent/tag mode."
+    description: "Optional maximum LLM turns override. Defaults to per-level Finder caps in review mode (quick: 5, standard: 7, deep: 9) and 40 in agent/tag mode."
     required: false
     default: ""
   timeout_minutes:

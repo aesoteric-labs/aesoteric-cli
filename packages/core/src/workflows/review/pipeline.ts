@@ -1283,6 +1283,7 @@ async function runAgentConversation<TResult>(params: {
   getResult: (conversationId: ConversationId) => TResult | undefined;
   parseFallback: (answerText: string) => TResult | undefined;
   onConversationReady?: (conversationId: ConversationId) => void;
+  onEnterSubmitOnly?: (conversationId: ConversationId) => void;
   shouldAbortNudge?: () => boolean;
   context: never;
 }): Promise<{
@@ -1348,6 +1349,7 @@ async function runAgentConversation<TResult>(params: {
 
   // If the model ended with text or hit turn_limit without calling the terminal tool, nudge once cleanly!
   if (!params.shouldAbortNudge?.() && (settled.status === "done" || settled.reason === "turn_limit")) {
+    params.onEnterSubmitOnly?.(convId);
     await params.runtime.commit(async (tx) => {
       await configure(tx as never, convId!, { maxTurns: 3 });
       return undefined;
@@ -1625,6 +1627,7 @@ export async function runAesotericReview(
     registerTriageConversation,
     registerFinderConversation,
     registerCandidateVerifierConversation,
+    enableSubmitOnlyMode,
   } = createReviewExtension({
     repoPath: request.repoPath,
     baseSha: snapshot.baseSha,
@@ -1632,17 +1635,69 @@ export async function runAesotericReview(
     sharedSystemPrompt,
     githubContext: request.githubContext,
     softWrapUpAfterTurns,
-    onTurnProgress: ({ conversationId, turn, toolName, softWrapUpTriggered }) => {
+    onTurnProgress: ({ conversationId, turn, toolName, softWrapUpTriggered, submitOnly }) => {
       const meta = conversationMeta.get(conversationId);
       const label = meta?.label ?? `Agent`;
       const stage = meta?.stage ?? "finder";
+      const suffix = submitOnly
+        ? " — submit-only mode active"
+        : softWrapUpTriggered
+          ? " — soft wrap-up note injected"
+          : "";
       emitProgress(
         stage,
-        `${label} turn ${turn} (${toolName})${softWrapUpTriggered ? " — soft wrap-up note injected" : ""}`,
+        `${label} turn ${turn} (${toolName})${suffix}`,
         { agent: label, turn, toolName },
       );
     },
   });
+
+  // Proactive Stage 1 wall-clock wrap-up state: armed ONLY when Stage 1 launches (never during Stage 0
+  // Triage), at 60% of the remaining reviewTimeoutMs budget aligned to `timeoutArmedAt`, so active Finders
+  // switch cleanly to submit-only mode while preserving 40% of remaining time for Stage 2 verification.
+  let timeoutArmedAt: number | undefined;
+  let stage1Completed = false;
+  let stage1WrapUpTriggered = false;
+  let stage1WrapUpLogged = false;
+  const activeFinderConversations = new Set<ConversationId>();
+  let stage1WrapUpTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const triggerStage1WrapUp = () => {
+    if (stage1Completed || isStopped()) return;
+    stage1WrapUpTriggered = true;
+    const switchedConvIds = new Set<ConversationId>();
+    for (const convId of activeFinderConversations) {
+      if (!submissions.has(convId)) {
+        enableSubmitOnlyMode(convId, "submit_findings");
+        switchedConvIds.add(convId);
+      }
+    }
+    for (const [lens, convId] of partialState.startedFinderConversations.entries()) {
+      if (!partialState.completedFinders.has(lens) && !submissions.has(convId)) {
+        enableSubmitOnlyMode(convId, "submit_findings");
+        switchedConvIds.add(convId);
+      }
+    }
+    if (!stage1WrapUpLogged) {
+      stage1WrapUpLogged = true;
+      emitProgress(
+        "finder",
+        `Stage 1 wrap-up budget reached — switching ${switchedConvIds.size > 0 ? `${switchedConvIds.size} ` : ""}active Finder(s) to submit-only mode to preserve budget for Stage 2 verification`,
+      );
+    }
+  };
+
+  const armStage1WrapUpTimer = () => {
+    if (stage1WrapUpTimer || stage1Completed || stage1WrapUpTriggered || isStopped()) return;
+    if (!Number.isFinite(reviewTimeoutMs) || reviewTimeoutMs <= 0) return;
+    const baseline = timeoutArmedAt ?? Date.now();
+    const remainingMs = Math.max(0, reviewTimeoutMs - (Date.now() - baseline));
+    const stage1WrapUpDelayMs = Math.floor(remainingMs * 0.6);
+    stage1WrapUpTimer = setTimeout(() => {
+      triggerStage1WrapUp();
+    }, stage1WrapUpDelayMs);
+    stage1WrapUpTimer.unref?.();
+  };
 
   // Stage 0: Dynamic Triage Orchestrator task (also warms the exact shared KV prefix for Stage 1!)
   const TriageTask = defineTask<TriageTaskInput, { phase: "run" }, TriageTaskOutput>({
@@ -1674,6 +1729,7 @@ export async function runAesotericReview(
             conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" });
             registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
           context: context as never,
         });
@@ -1721,14 +1777,36 @@ export async function runAesotericReview(
           ]);
         }
 
-        const startedAt = Date.now();
         const agentLabel = `Stage 1 Finder (${task.input.lens})`;
+        if (stage1WrapUpTriggered && !stage1Completed && !isStopped()) {
+          const skippedResult: FinderTaskOutput = {
+            lens: task.input.lens,
+            findings: [],
+            durationMs: 0,
+            status: "failed",
+            error: "Skipped: Stage 1 wrap-up budget reached before launch",
+          };
+          partialState.completedFinders.set(task.input.lens, skippedResult);
+          emitProgress(
+            "finder",
+            `${agentLabel} skipped — Stage 1 wrap-up budget reached before launch`,
+            { agent: agentLabel },
+          );
+          await runtime.commit(
+            () => ({ status: "terminal", outcome: { status: "completed", result: skippedResult } }),
+            context,
+          );
+          return;
+        }
+
+        const startedAt = Date.now();
         emitProgress(
           "finder",
           `${agentLabel} started (effort=${finderEffort}, maxTurns=${task.input.maxTurns})`,
           { agent: agentLabel },
         );
         let runRes;
+        let finderConvId: ConversationId | undefined;
         try {
           runRes = await runAgentConversation<SubmissionPayload>({
             runtime: runtime as never,
@@ -1742,14 +1820,20 @@ export async function runAesotericReview(
             getResult: (convId) => submissions.get(convId),
             parseFallback: tryParseFallbackJson,
             onConversationReady: (convId) => {
+              finderConvId = convId;
               partialState.startedFinderConversations.set(task.input.lens, convId);
+              activeFinderConversations.add(convId);
               conversationMeta.set(convId, { stage: "finder", label: agentLabel });
               registerFinderConversation(convId);
             },
+            onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_findings"),
             shouldAbortNudge: isStopped,
             context: context as never,
           });
         } finally {
+          if (finderConvId !== undefined) {
+            activeFinderConversations.delete(finderConvId);
+          }
           if (task.input.isPrewarmLeader) {
             resolvePrewarm();
           }
@@ -1820,6 +1904,7 @@ export async function runAesotericReview(
             conversationMeta.set(convId, { stage: "verifier", label: agentLabel });
             registerCandidateVerifierConversation(convId, cluster.primary);
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           context: context as never,
         });
@@ -1882,6 +1967,7 @@ export async function runAesotericReview(
             conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel });
             registerCandidateVerifierConversation(convId, cluster.primary);
           },
+          onEnterSubmitOnly: (convId) => enableSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           context: context as never,
         });
@@ -2013,6 +2099,7 @@ export async function runAesotericReview(
         partialState.specialistsCount = triageCtx.specialistsCount;
         partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
         partialState.findersStartedAt = findersStartedAt;
+        armStage1WrapUpTimer();
         emitProgress(
           "finder",
           `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
@@ -2139,6 +2226,7 @@ export async function runAesotericReview(
         partialState.specialistsCount = triageCtx.specialistsCount;
         partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens);
         partialState.findersStartedAt = findersStartedAt;
+        armStage1WrapUpTimer();
         emitProgress(
           "finder",
           `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`,
@@ -2206,7 +2294,7 @@ export async function runAesotericReview(
           return;
         }
 
-        if (cp.nextIndex < cp.finderLaunchSpecs.length) {
+        if (cp.nextIndex < cp.finderLaunchSpecs.length && !stage1WrapUpTriggered) {
           const finderMaxTurns = resolveFinderMaxTurns(
             cp.triageCtx.reviewLevel,
             task.input.explicitFinderMaxTurns,
@@ -2253,6 +2341,32 @@ export async function runAesotericReview(
           return;
         }
 
+        if (cp.nextIndex < cp.finderLaunchSpecs.length && stage1WrapUpTriggered) {
+          const skippedLenses: FinderLensId[] = [];
+          for (let i = cp.nextIndex; i < cp.finderLaunchSpecs.length; i++) {
+            const spec = cp.finderLaunchSpecs[i];
+            const skippedResult: FinderTaskOutput = {
+              lens: spec.lens,
+              findings: [],
+              durationMs: 0,
+              status: "failed",
+              error: "Skipped: Stage 1 wrap-up budget reached before launch",
+            };
+            partialState.completedFinders.set(spec.lens, skippedResult);
+            completedFinderResults.push(skippedResult);
+            skippedLenses.push(spec.lens);
+          }
+          emitProgress(
+            "finder",
+            `Stage 1 wrap-up budget reached — skipping ${skippedLenses.length} unstarted Finder(s) [${skippedLenses.join(", ")}] to preserve budget for Stage 2 verification`,
+          );
+        }
+
+        stage1Completed = true;
+        if (stage1WrapUpTimer) {
+          clearTimeout(stage1WrapUpTimer);
+          stage1WrapUpTimer = undefined;
+        }
         const findersDurationMs = Date.now() - cp.findersStartedAt;
         const finderResults = completedFinderResults;
         const allCandidates = finderResults.flatMap((r) => r.findings);
@@ -2618,6 +2732,7 @@ export async function runAesotericReview(
       });
       const triageMaxTurns = diffInlined ? DEFAULT_MAX_TURNS_TRIAGE_INLINE : DEFAULT_MAX_TURNS_TRIAGE;
 
+      timeoutArmedAt = Date.now();
       const orchestratorId = await root.commit(
         (tx) =>
           tx.createTask(
@@ -2683,6 +2798,10 @@ export async function runAesotericReview(
         settled = await harness.waitForTask(orchestratorId, context);
       } finally {
         clearTimeout(timer);
+        if (stage1WrapUpTimer) {
+          clearTimeout(stage1WrapUpTimer);
+          stage1WrapUpTimer = undefined;
+        }
         if (request.abortSignal) {
           request.abortSignal.removeEventListener("abort", onExternalAbort);
         }

@@ -542,8 +542,21 @@ export function validateVerifierCandidateAccounting(
   };
 }
 
+export type ReviewTerminalToolName = "submit_triage" | "submit_findings" | "submit_verification";
+
 export const TRIAGE_INLINE_ONLY_ERROR =
   "Triage with an inline diff must not browse files — call submit_triage directly using the inline diff above.";
+
+export function formatSubmitOnlyExplorationError(requiredTool: ReviewTerminalToolName): string {
+  switch (requiredTool) {
+    case "submit_triage":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).";
+    case "submit_verification":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.";
+    case "submit_findings":
+      return "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_findings` immediately with what you have already verified (or an empty findings array if none).";
+  }
+}
 
 export function formatFinderSoftWrapUpNote(completedTurns: number): string {
   return `[Review Pacing] You have completed ${completedTurns} investigation turns. Finish verifying your active hypotheses on the PR's changed code and call submit_findings as soon as you are ready; avoid drifting into unrelated modules.`;
@@ -558,6 +571,7 @@ export interface ReviewExtensionBundle {
   registerFinderConversation: (conversationId: ConversationId) => void;
   registerCandidateVerifierConversation: (conversationId: ConversationId, fallbackFinding?: Finding) => void;
   registerVerifierConversation: (conversationId: ConversationId, expectedCandidateCount: number) => void;
+  enableSubmitOnlyMode: (conversationId: ConversationId, requiredTool: ReviewTerminalToolName) => void;
 }
 
 /**
@@ -577,6 +591,7 @@ export interface ReviewTurnProgressInfo {
   turn: number;
   toolName: string;
   softWrapUpTriggered: boolean;
+  submitOnly?: boolean;
 }
 
 export function createReviewExtension(params: {
@@ -600,6 +615,7 @@ export function createReviewExtension(params: {
   const verifications = new Map<ConversationId, VerificationSubmission>();
   const triageConversations = new Set<ConversationId>();
   const triageInlineOnly = new Set<ConversationId>();
+  const submitOnlyConversations = new Map<ConversationId, ReviewTerminalToolName>();
   const finderConversations = new Set<ConversationId>();
   const candidateVerifierFallbacks = new Map<ConversationId, Finding | undefined>();
   const verifierCandidateCounts = new Map<ConversationId, number>();
@@ -614,8 +630,23 @@ export function createReviewExtension(params: {
     }
   };
 
-  const guardTriageInlineOnly = (api?: { conversationId?: ConversationId }) => {
-    if (api?.conversationId !== undefined && triageInlineOnly.has(api.conversationId)) {
+  const enableSubmitOnlyMode = (
+    conversationId: ConversationId,
+    requiredTool: ReviewTerminalToolName,
+  ) => {
+    submitOnlyConversations.set(conversationId, requiredTool);
+  };
+
+  const guardExplorationTool = (api?: { conversationId?: ConversationId }) => {
+    if (api?.conversationId === undefined) return undefined;
+    const requiredTool = submitOnlyConversations.get(api.conversationId);
+    if (requiredTool) {
+      return {
+        output: [{ type: "text" as const, text: formatSubmitOnlyExplorationError(requiredTool) }],
+        isError: true as const,
+      };
+    }
+    if (triageInlineOnly.has(api.conversationId)) {
       return {
         output: [{ type: "text" as const, text: TRIAGE_INLINE_ONLY_ERROR }],
         isError: true as const,
@@ -650,7 +681,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const target = resolveConfinedPath(repoRealPath, args.path);
       const stat = fs.statSync(target);
@@ -710,7 +741,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const target = args.path ? resolveConfinedPath(repoRealPath, args.path) : repoRealPath;
       const maxResults = Math.min(100, Math.max(1, args.max_results ?? 40));
@@ -774,7 +805,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const symbolName = args.symbol.trim();
       if (!symbolName) {
@@ -848,7 +879,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const rootDir = resolveConfinedPath(repoRealPath, args.path ?? ".");
       const stat = fs.statSync(rootDir);
@@ -914,7 +945,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const base = args.base_ref ? assertSafeGitRef(args.base_ref, "base_ref") : defaultBase;
       const head = args.head_ref ? assertSafeGitRef(args.head_ref, "head_ref") : defaultHead;
@@ -943,7 +974,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const rev = assertSafeGitRef(args.rev, "rev");
       let spec = rev;
@@ -972,7 +1003,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const rev = args.rev
         ? assertSafeGitRef(args.rev, "rev")
@@ -1005,7 +1036,7 @@ export function createReviewExtension(params: {
     }),
     replay: "safe",
     execute: async (args, api) => {
-      const blocked = guardTriageInlineOnly(api);
+      const blocked = guardExplorationTool(api);
       if (blocked) return blocked;
       const relPath = args.path.trim();
       if (!relPath || relPath.startsWith("-") || relPath.includes("..") || path.isAbsolute(relPath)) {
@@ -1064,7 +1095,9 @@ export function createReviewExtension(params: {
       limit: opt(int({ minimum: 1, maximum: 100, description: "Max review threads/comments to return (default 30, max 100)" })),
     }),
     replay: "safe",
-    execute: async (args) => {
+    execute: async (args, api) => {
+      const blocked = guardExplorationTool(api);
+      if (blocked) return blocked;
       if (!params.githubContext) {
         return { output: [{ type: "text", text: "GitHub API context unavailable in local CLI mode" }] };
       }
@@ -1108,7 +1141,9 @@ export function createReviewExtension(params: {
       ),
     }),
     replay: "safe",
-    execute: async (args) => {
+    execute: async (args, api) => {
+      const blocked = guardExplorationTool(api);
+      if (blocked) return blocked;
       if (!params.githubContext) {
         return { output: [{ type: "text", text: "GitHub API context unavailable in local CLI mode" }] };
       }
@@ -1357,11 +1392,14 @@ export function createReviewExtension(params: {
             ? "verifier"
             : undefined;
 
+      const isSubmitOnly = submitOnlyConversations.has(api.conversationId);
+      const isTerminating = Boolean(result.control?.terminate);
       const needsWrapUpCheck =
         softWrapUpAfterTurns > 0 &&
         isFinder &&
+        !isSubmitOnly &&
         call.name !== "submit_findings" &&
-        !result.control?.terminate;
+        !isTerminating;
       const needsProgressCallback = Boolean(params.onTurnProgress && role);
 
       if (!needsWrapUpCheck && !needsProgressCallback) return undefined;
@@ -1384,6 +1422,7 @@ export function createReviewExtension(params: {
             turn: completedTurns,
             toolName: call.name,
             softWrapUpTriggered,
+            submitOnly: isSubmitOnly && !isTerminating,
           });
         } catch {
           // Never let a progress listener break tool execution
@@ -1438,5 +1477,6 @@ export function createReviewExtension(params: {
     registerFinderConversation,
     registerCandidateVerifierConversation,
     registerVerifierConversation,
+    enableSubmitOnlyMode,
   };
 }

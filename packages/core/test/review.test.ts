@@ -78,7 +78,11 @@ import {
 import type { CandidateFinding, PipelineFinding as Finding } from "../src/core/schema/types.js";
 import { DEFAULT_MAX_TURNS_TRIAGE_INLINE } from "../src/workflows/review/pipeline.js";
 import { DEFAULT_SOFT_WRAP_UP_AFTER_TURNS } from "../src/core/runtime/models.js";
-import { TRIAGE_INLINE_ONLY_ERROR, formatFinderSoftWrapUpNote } from "../src/core/tools/readonly.js";
+import {
+  TRIAGE_INLINE_ONLY_ERROR,
+  formatFinderSoftWrapUpNote,
+  formatSubmitOnlyExplorationError,
+} from "../src/core/tools/readonly.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -192,14 +196,14 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
     assert.equal(DEFAULT_EFFORT, "high");
     assert.equal(DEFAULT_FINDER_EFFORT, "high");
     assert.equal(DEFAULT_VERIFIER_EFFORT, "high");
-    assert.equal(DEFAULT_MAX_TURNS_FINDER, 14);
-    assert.deepEqual(DEFAULT_MAX_TURNS_FINDER_BY_LEVEL, { quick: 8, standard: 14, deep: 20 });
-    assert.equal(resolveFinderMaxTurns("quick"), 8);
-    assert.equal(resolveFinderMaxTurns("standard"), 14);
-    assert.equal(resolveFinderMaxTurns("deep"), 20);
+    assert.equal(DEFAULT_MAX_TURNS_FINDER, 7);
+    assert.deepEqual(DEFAULT_MAX_TURNS_FINDER_BY_LEVEL, { quick: 5, standard: 7, deep: 9 });
+    assert.equal(resolveFinderMaxTurns("quick"), 5);
+    assert.equal(resolveFinderMaxTurns("standard"), 7);
+    assert.equal(resolveFinderMaxTurns("deep"), 9);
     assert.equal(resolveFinderMaxTurns("deep", 16), 16);
-    assert.equal(DEFAULT_MAX_TURNS_VERIFIER, 10);
-    assert.equal(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, 6);
+    assert.equal(DEFAULT_MAX_TURNS_VERIFIER, 6);
+    assert.equal(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, 4);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE, 4);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE_INLINE, 2);
     assert.equal(DEFAULT_MAX_TOTAL_FINDERS, 5);
@@ -2300,7 +2304,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
     }
   });
 
-  it("appends non-blocking soft wrap-up steer to Finder tool results starting after turn 6 without blocking deep work", async () => {
+  it("appends non-blocking soft wrap-up steer to Finder tool results starting after turn 4 without blocking deep work", async () => {
     const repo = createTempGitRepo((dir) => {
       fs.writeFileSync(path.join(dir, "app.py"), "def compute(n):\n    return n + 1\n");
       git(dir, ["add", "."]);
@@ -2331,25 +2335,25 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
           finderTurn += 1;
           finderWireBodies.push(parsed);
 
-          // Turns 1..5: single read_file -> NO pacing note should appear in tool results!
-          if (finderTurn <= 5) {
+          // Turns 1..3: single read_file -> NO pacing note should appear in tool results!
+          if (finderTurn <= 3) {
             writeSseToolCallResponse(res, `call_f_t${finderTurn}`, "read_file", { path: "app.py" });
             return;
           }
-          // Turn 6: parallel batch of 2 tools -> pacing note must appear ONCE on the LAST tool result only!
-          if (finderTurn === 6) {
+          // Turn 4: parallel batch of 2 tools -> pacing note must appear ONCE on the LAST tool result only!
+          if (finderTurn === 4) {
             writeSseToolCallsResponse(res, [
-              { id: "call_f_t6_first", name: "read_file", args: { path: "app.py" } },
-              { id: "call_f_t6_last", name: "list_files", args: { path: "." } },
+              { id: "call_f_t4_first", name: "read_file", args: { path: "app.py" } },
+              { id: "call_f_t4_last", name: "list_files", args: { path: "." } },
             ]);
             return;
           }
-          // Turn 7: prove soft steer NEVER blocks genuine deep work -> Finder can still inspect more!
-          if (finderTurn === 7) {
-            writeSseToolCallResponse(res, "call_f_t7", "read_file", { path: "app.py" });
+          // Turn 5: prove soft steer NEVER blocks genuine deep work -> Finder can still inspect more!
+          if (finderTurn === 5) {
+            writeSseToolCallResponse(res, "call_f_t5", "read_file", { path: "app.py" });
             return;
           }
-          // Turn 8: Finder submits findings cleanly!
+          // Turn 6: Finder submits findings cleanly!
           writeSseToolCallResponse(res, "call_f_submit", "submit_findings", {
             findings: [
               makeFinding({
@@ -2364,12 +2368,13 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
           return;
         }
 
-        // Stage 2 Verifier: run 7 turns to prove Verifiers do NOT receive Finder's submit_findings steer!
+        // Stage 2 Verifier: run 5 exploration turns + 1 submit turn (within DEFAULT_MAX_TURNS_VERIFIER=6)
+        // to prove Verifiers do NOT receive Finder's submit_findings steer!
         verifierTurn += 1;
         for (const m of messages) {
           if (m.role === "tool" && m.content) verifierToolMessages.push(m.content);
         }
-        if (verifierTurn <= 7) {
+        if (verifierTurn <= 5) {
           writeSseToolCallResponse(res, `call_v_t${verifierTurn}`, "read_file", { path: "app.py" });
           return;
         }
@@ -2398,23 +2403,24 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         baseSha: repo.baseSha,
         headSha: repo.headSha,
         prTitle: "Soft wrap-up steer test",
-        prBody: "Tests non-blocking pacing steer after 6 Finder turns",
+        prBody: "Tests non-blocking pacing steer after 4 Finder turns",
         apiKey: "test-key",
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
         level: "quick",
+        maxTurnsFinder: 6,
         enableTriage: false,
         staggerMs: 0,
       });
 
-      assert.equal(finderTurn, 8, "Finder must complete 7 investigation turns + 1 submit turn without being blocked");
-      assert.equal(verifierTurn, 8);
+      assert.equal(finderTurn, 6, "Finder must complete 5 investigation turns + 1 submit turn without being blocked");
+      assert.equal(verifierTurn, 6);
       assert.equal(result.findings.length, 1);
       assert.equal(result.telemetry.incompleteAgents.length, 0);
 
       const finderAgent = result.telemetry.agents.find((a) => a.name.startsWith("Finder"));
-      assert.equal(finderAgent?.turnsCount, 8);
+      assert.equal(finderAgent?.turnsCount, 6);
 
-      // Verify KV prefix messages[0], messages[1], messages[2] stayed 100% byte-identical across all 8 turns!
+      // Verify KV prefix messages[0], messages[1], messages[2] stayed 100% byte-identical across all 6 turns!
       const sysSet = new Set<string>();
       const prefixSet = new Set<string>();
       const briefSet = new Set<string>();
@@ -2431,42 +2437,42 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       assert.equal(prefixSet.size, 1);
       assert.equal(briefSet.size, 1);
 
-      // Inspect the final Turn 8 wire transcript to verify exact per-turn pacing behavior!
-      const turn8Messages = finderWireBodies[7].messages as Array<{
+      // Inspect the final Turn 6 wire transcript to verify exact per-turn pacing behavior!
+      const turn6Messages = finderWireBodies[5].messages as Array<{
         role: string;
         content?: string;
         tool_call_id?: string;
       }>;
       const toolResultsById = new Map(
-        turn8Messages
+        turn6Messages
           .filter((m) => m.role === "tool" && m.tool_call_id)
           .map((m) => [m.tool_call_id!, m.content ?? ""]),
       );
 
-      // Turns 1..5: ZERO pacing notes
-      for (let t = 1; t <= 5; t++) {
+      // Turns 1..3: ZERO pacing notes
+      for (let t = 1; t <= 3; t++) {
         const text = toolResultsById.get(`call_f_t${t}`) ?? "";
         assert.ok(text.includes("def compute(n):"), `Expected file content on turn ${t}`);
         assert.doesNotMatch(text, /\[Review Pacing\]/, `Turn ${t} must NOT include soft wrap-up steer`);
       }
 
-      // Turn 6 parallel batch: first call has NO pacing note; last call has exact Turn 6 steer!
-      const t6First = toolResultsById.get("call_f_t6_first") ?? "";
-      const t6Last = toolResultsById.get("call_f_t6_last") ?? "";
-      assert.doesNotMatch(t6First, /\[Review Pacing\]/, "Only the last tool call in a parallel batch gets the pacing note");
+      // Turn 4 parallel batch: first call has NO pacing note; last call has exact Turn 4 steer!
+      const t4First = toolResultsById.get("call_f_t4_first") ?? "";
+      const t4Last = toolResultsById.get("call_f_t4_last") ?? "";
+      assert.doesNotMatch(t4First, /\[Review Pacing\]/, "Only the last tool call in a parallel batch gets the pacing note");
       assert.ok(
-        t6Last.includes(formatFinderSoftWrapUpNote(6)),
-        `Expected Turn 6 pacing note in last parallel tool result, got:\n${t6Last}`,
+        t4Last.includes(formatFinderSoftWrapUpNote(4)),
+        `Expected Turn 4 pacing note in last parallel tool result, got:\n${t4Last}`,
       );
 
-      // Turn 7: non-blocking steer updates turn count to 7
-      const t7 = toolResultsById.get("call_f_t7") ?? "";
+      // Turn 5: non-blocking steer updates turn count to 5
+      const t5 = toolResultsById.get("call_f_t5") ?? "";
       assert.ok(
-        t7.includes(formatFinderSoftWrapUpNote(7)),
-        `Expected Turn 7 pacing note, got:\n${t7}`,
+        t5.includes(formatFinderSoftWrapUpNote(5)),
+        `Expected Turn 5 pacing note, got:\n${t5}`,
       );
 
-      // Verifier (even after 7 turns) must NEVER receive Finder's submit_findings pacing steer
+      // Verifier (even after 5 exploration turns) must NEVER receive Finder's submit_findings pacing steer
       assert.ok(
         verifierToolMessages.every((text) => !text.includes("[Review Pacing]")),
         "Verifier must not receive Finder pacing notes",
@@ -2836,6 +2842,747 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       for (const r of openResponses) {
         if (!r.writableEnded) r.end();
       }
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("enforces hard submit-only exploration guard on all 10 exploration tools during Finder nudge without mutating tools array", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    try {
+      // 1. Direct unit test: ALL 10 exploration tools immediately reject with isError: true in submit-only mode
+      const bundle = createReviewExtension({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        sharedSystemPrompt: "trusted system",
+        githubContext: {
+          getPrComments: async () => "comment",
+          getLinkedIssues: async () => "issue",
+        },
+      });
+      const convId = "conv-submit-only-finder" as never;
+      bundle.registerFinderConversation(convId);
+      bundle.enableSubmitOnlyMode(convId, "submit_findings");
+
+      const explorationCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+        { name: "read_file", args: { path: "app.py" } },
+        { name: "grep_code", args: { pattern: "calc" } },
+        { name: "find_symbol", args: { symbol: "calc" } },
+        { name: "list_files", args: { path: "." } },
+        { name: "git_diff", args: { path: "app.py" } },
+        { name: "git_show", args: { rev: repo.headSha, path: "app.py" } },
+        { name: "git_log", args: { path: "app.py" } },
+        { name: "git_blame", args: { path: "app.py" } },
+        { name: "get_pr_comments", args: {} },
+        { name: "get_linked_issues", args: {} },
+      ];
+      const expectedErr = formatSubmitOnlyExplorationError("submit_findings");
+      assert.match(expectedErr, /`submit_findings`/);
+      assert.match(expectedErr, /empty findings array/);
+      assert.equal(
+        formatSubmitOnlyExplorationError("submit_triage"),
+        "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_triage` immediately with your review plan (review_level, is_high_risk, rationale, and specialists).",
+      );
+      assert.equal(
+        formatSubmitOnlyExplorationError("submit_verification"),
+        "Investigation budget exhausted. Exploration tools are now disabled. Call `submit_verification` immediately with your verification decision ('keep' or 'drop'), confidence (0-100), and code-backed reason.",
+      );
+      for (const tc of explorationCalls) {
+        const tool = bundle.extension.tools!.find((t) => t.name === tc.name);
+        assert.ok(tool, `Expected tool ${tc.name} in extension`);
+        const res = await tool.execute(tc.args as never, { conversationId: convId } as never, undefined as never);
+        assert.equal(res.isError, true, `${tc.name} must return isError=true in submit-only mode`);
+        const text = (res.output as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+        assert.equal(text, expectedErr, `${tc.name} must instruct calling submit_findings`);
+      }
+
+      // 1b. ALL 3 terminal tools MUST remain callable and terminate cleanly while submit-only mode is active
+      const submitFindingsTool = bundle.extension.tools!.find((t) => t.name === "submit_findings")!;
+      const finderTermRes = await submitFindingsTool.execute(
+        { findings: [] } as never,
+        { conversationId: convId } as never,
+        undefined as never,
+      );
+      assert.notEqual(finderTermRes.isError, true, "submit_findings must NOT be blocked in submit-only mode");
+      assert.equal(finderTermRes.control?.terminate, true);
+
+      const triageConvId = "conv-submit-only-triage" as never;
+      bundle.registerTriageConversation(triageConvId, { inlineOnly: false });
+      bundle.enableSubmitOnlyMode(triageConvId, "submit_triage");
+      const submitTriageTool = bundle.extension.tools!.find((t) => t.name === "submit_triage")!;
+      const triageTermRes = await submitTriageTool.execute(
+        {
+          review_level: "quick",
+          is_high_risk: false,
+          rationale: "Small file change",
+          specialists: [
+            {
+              id: "core",
+              label: "Core",
+              focus_files: ["app.py"],
+              focus_prompt: "Check calc",
+              is_security: false,
+              rollouts: 1,
+            },
+          ],
+        } as never,
+        { conversationId: triageConvId } as never,
+        undefined as never,
+      );
+      assert.notEqual(triageTermRes.isError, true, "submit_triage must NOT be blocked in submit-only mode");
+      assert.equal(triageTermRes.control?.terminate, true);
+
+      const verifierConvId = "conv-submit-only-verifier" as never;
+      bundle.registerCandidateVerifierConversation(verifierConvId);
+      bundle.enableSubmitOnlyMode(verifierConvId, "submit_verification");
+      const submitVerificationTool = bundle.extension.tools!.find((t) => t.name === "submit_verification")!;
+      const verifierTermRes = await submitVerificationTool.execute(
+        {
+          decision: "drop",
+          confidence: 20,
+          reason: "Verified false positive in app.py.",
+        } as never,
+        { conversationId: verifierConvId } as never,
+        undefined as never,
+      );
+      assert.notEqual(verifierTermRes.isError, true, "submit_verification must NOT be blocked in submit-only mode");
+      assert.equal(verifierTermRes.control?.terminate, true);
+
+      // 2. End-to-end wire test: Finder hits maxTurns=2 -> enters nudge -> tries read_file + grep_code ->
+      //    both are immediately rejected with isError: true pointing at submit_findings -> Finder submits cleanly!
+      let finderTurn = 0;
+      const finderWireBodies: Array<Record<string, unknown>> = [];
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          const messages = parsed.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+          const brief = messages[2]?.content ?? "";
+
+          if (brief.includes("Unified Quick Reviewer")) {
+            finderTurn += 1;
+            finderWireBodies.push(parsed);
+            if (finderTurn === 1) {
+              writeSseToolCallResponse(res, "call_f_1", "read_file", { path: "app.py" });
+              return;
+            }
+            if (finderTurn === 2) {
+              writeSseToolCallResponse(res, "call_f_2", "grep_code", { pattern: "calc" });
+              return;
+            }
+            if (finderTurn === 3) {
+              // Nudge turn 1: stubbornly attempt exploration tools
+              writeSseToolCallsResponse(res, [
+                { id: "call_f_nudge_read", name: "read_file", args: { path: "app.py" } },
+                { id: "call_f_nudge_grep", name: "grep_code", args: { pattern: "calc" } },
+              ]);
+              return;
+            }
+            // Nudge turn 2: obey hard guard and submit_findings
+            writeSseToolCallResponse(res, "call_f_submit", "submit_findings", {
+              findings: [
+                makeFinding({
+                  path: "app.py",
+                  start_line: 2,
+                  end_line: 2,
+                  severity: "important",
+                  title: "calc subtracts instead of adding",
+                }),
+              ],
+            });
+            return;
+          }
+
+          writeSseToolCallResponse(res, "call_v_keep", "submit_verification", {
+            decision: "keep",
+            confidence: 95,
+            reason: "Verified regression in app.py:2.",
+            finding: makeFinding({
+              path: "app.py",
+              start_line: 2,
+              end_line: 2,
+              severity: "important",
+              title: "calc subtracts instead of adding",
+            }),
+          });
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+
+      try {
+        const nudgeLogs: string[] = [];
+        const result = await runAesotericReview({
+          repoPath: repo.dir,
+          baseSha: repo.baseSha,
+          headSha: repo.headSha,
+          prTitle: "Finder nudge submit-only test",
+          prBody: "Tests hard exploration block during Finder nudge",
+          apiKey: "test-key",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          level: "quick",
+          enableTriage: false,
+          maxTurnsFinder: 2,
+          softWrapUpAfterTurns: 1,
+          staggerMs: 0,
+          onLog: (line) => nudgeLogs.push(line),
+        });
+
+        assert.equal(finderTurn, 4);
+        assert.equal(result.verdict, "request_changes");
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.telemetry.incompleteAgents.length, 0);
+        const finderStats = result.telemetry.agents.find((a) => a.name.startsWith("Finder"));
+        assert.equal(finderStats?.status, "completed");
+
+        // Terminal submit_findings log must NOT carry the warning-like submit-only suffix
+        const submitLog = nudgeLogs.find((l) => l.includes("(submit_findings)"));
+        assert.ok(submitLog, "Expected submit_findings turn progress log");
+        assert.doesNotMatch(submitLog, /submit-only mode active/, "Terminal tool progress log must suppress submit-only suffix");
+
+        // Tools array on the wire MUST stay 100% byte-identical across all turns (KV cache safety!)
+        const toolsSnapshots = new Set(finderWireBodies.map((b) => JSON.stringify(b.tools)));
+        assert.equal(toolsSnapshots.size, 1, "Tools array must never mutate mid-conversation");
+
+        // Verify Turn 3 blocked exploration calls returned hard submit-only errors without file contents or redundant pacing spam
+        const finalMsgs = finderWireBodies[3].messages as Array<{
+          role: string;
+          content?: string;
+          tool_call_id?: string;
+        }>;
+        const toolResultsById = new Map(
+          finalMsgs
+            .filter((m) => m.role === "tool" && m.tool_call_id)
+            .map((m) => [m.tool_call_id!, m.content ?? ""]),
+        );
+        const blockedRead = toolResultsById.get("call_f_nudge_read") ?? "";
+        const blockedGrep = toolResultsById.get("call_f_nudge_grep") ?? "";
+        assert.ok(blockedRead.includes(expectedErr), `Expected hard submit-only error, got:\n${blockedRead}`);
+        assert.ok(blockedGrep.includes(expectedErr), `Expected hard submit-only error, got:\n${blockedGrep}`);
+        assert.doesNotMatch(blockedRead, /def calc/, "Blocked read_file must not leak file contents");
+        assert.doesNotMatch(blockedGrep, /\[Review Pacing\]/, "Must not spam soft wrap-up notes in submit-only mode");
+      } finally {
+        server.close();
+      }
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("enforces hard submit-only exploration guard during Verifier nudge pointing at submit_verification", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    let verifierTurn = 0;
+    const verifierWireBodies: Array<Record<string, unknown>> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        if (brief.includes("Unified Quick Reviewer")) {
+          writeSseToolCallResponse(res, "call_f_fast", "submit_findings", {
+            findings: [
+              makeFinding({
+                path: "app.py",
+                start_line: 2,
+                end_line: 2,
+                severity: "important",
+                title: "calc subtracts instead of adding",
+              }),
+            ],
+          });
+          return;
+        }
+
+        verifierTurn += 1;
+        verifierWireBodies.push(parsed);
+        if (verifierTurn === 1) {
+          writeSseToolCallResponse(res, "call_v_1", "read_file", { path: "app.py" });
+          return;
+        }
+        if (verifierTurn === 2) {
+          writeSseToolCallResponse(res, "call_v_2", "git_diff", { path: "app.py" });
+          return;
+        }
+        if (verifierTurn === 3) {
+          // Nudge turn 1: stubbornly try exploration tools
+          writeSseToolCallsResponse(res, [
+            { id: "call_v_nudge_read", name: "read_file", args: { path: "app.py" } },
+            { id: "call_v_nudge_list", name: "list_files", args: { path: "." } },
+          ]);
+          return;
+        }
+        writeSseToolCallResponse(res, "call_v_submit", "submit_verification", {
+          decision: "keep",
+          confidence: 92,
+          reason: "Confirmed calc() subtraction bug in app.py:2.",
+          finding: makeFinding({
+            path: "app.py",
+            start_line: 2,
+            end_line: 2,
+            severity: "important",
+            title: "calc subtracts instead of adding",
+          }),
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Verifier nudge submit-only test",
+        prBody: "Tests hard exploration block during Verifier nudge",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        level: "quick",
+        enableTriage: false,
+        maxTurnsVerifier: 2,
+        staggerMs: 0,
+      });
+
+      assert.equal(verifierTurn, 4);
+      assert.equal(result.verdict, "request_changes");
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.telemetry.incompleteAgents.length, 0);
+      const verifierStats = result.telemetry.agents.find((a) => a.name.startsWith("Verifier"));
+      assert.equal(verifierStats?.status, "completed");
+
+      const toolsSnapshots = new Set(verifierWireBodies.map((b) => JSON.stringify(b.tools)));
+      assert.equal(toolsSnapshots.size, 1, "Verifier tools array must remain byte-identical across turns");
+
+      const expectedErr = formatSubmitOnlyExplorationError("submit_verification");
+      const finalMsgs = verifierWireBodies[3].messages as Array<{
+        role: string;
+        content?: string;
+        tool_call_id?: string;
+      }>;
+      const toolResultsById = new Map(
+        finalMsgs
+          .filter((m) => m.role === "tool" && m.tool_call_id)
+          .map((m) => [m.tool_call_id!, m.content ?? ""]),
+      );
+      const blockedRead = toolResultsById.get("call_v_nudge_read") ?? "";
+      const blockedList = toolResultsById.get("call_v_nudge_list") ?? "";
+      assert.ok(blockedRead.includes(expectedErr), `Expected submit_verification error, got:\n${blockedRead}`);
+      assert.ok(blockedList.includes(expectedErr), `Expected submit_verification error, got:\n${blockedList}`);
+      assert.doesNotMatch(blockedRead, /def calc/);
+    } finally {
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("proactively switches exploring Finders to submit-only mode at 60% of reviewTimeoutMs so Stage 2 completes a non-partial review", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    let finderTurn = 0;
+    let verifierRan = false;
+    let sawSubmitOnlyRejectionOnWire = false;
+    const expectedFinderErr = formatSubmitOnlyExplorationError("submit_findings");
+    const logLines: string[] = [];
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    // Deterministic barrier: release Finder Turn 2 immediately once Stage 1 wrap-up fires
+    let wrapUpFired = false;
+    let releaseTurn2: (() => void) | undefined;
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        if (brief.includes("Unified Quick Reviewer")) {
+          finderTurn += 1;
+          if (finderTurn === 1) {
+            // Turn 1: quick read_file while well within Stage 1 budget
+            writeSseToolCallResponse(res, "call_f_wall_1", "read_file", { path: "app.py" });
+            return;
+          }
+          if (finderTurn === 2) {
+            // Turn 2: wait deterministically until Stage 1 60% wrap-up fires, then attempt another read_file!
+            let sent = false;
+            const sendBlockedCall = () => {
+              if (sent || res.writableEnded) return;
+              sent = true;
+              writeSseToolCallResponse(res, "call_f_wall_2_blocked", "read_file", { path: "app.py" });
+            };
+            if (wrapUpFired) {
+              sendBlockedCall();
+            } else {
+              releaseTurn2 = sendBlockedCall;
+              const fallback = setTimeout(sendBlockedCall, 2200);
+              fallback.unref?.();
+              pendingTimers.push(fallback);
+            }
+            return;
+          }
+          // Turn 3: check that Turn 2's read_file was rejected with submit_findings error, then submit!
+          const blockedMsg = messages.find((m) => m.role === "tool" && m.tool_call_id === "call_f_wall_2_blocked");
+          if (blockedMsg?.content?.includes(expectedFinderErr) && !blockedMsg.content.includes("def calc")) {
+            sawSubmitOnlyRejectionOnWire = true;
+          }
+          writeSseToolCallResponse(res, "call_f_wall_submit", "submit_findings", {
+            findings: [
+              makeFinding({
+                path: "app.py",
+                start_line: 2,
+                end_line: 2,
+                severity: "important",
+                title: "calc subtracts instead of adding",
+              }),
+            ],
+          });
+          return;
+        }
+
+        // Stage 2 Verifier runs in the remaining 40% budget and completes cleanly!
+        verifierRan = true;
+        writeSseToolCallResponse(res, "call_v_wall_keep", "submit_verification", {
+          decision: "keep",
+          confidence: 96,
+          reason: "Verified regression in app.py:2 within preserved Stage 2 budget.",
+          finding: makeFinding({
+            path: "app.py",
+            start_line: 2,
+            end_line: 2,
+            severity: "important",
+            title: "calc subtracts instead of adding",
+          }),
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Stage 1 60% wall-clock wrap-up test",
+        prBody: "Tests proactive Stage 1 wrap-up preserving Stage 2 verification budget",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        level: "quick",
+        enableTriage: false,
+        maxTurnsFinder: 10,
+        staggerMs: 0,
+        reviewTimeoutMs: 2500,
+        onLog: (line) => {
+          logLines.push(line);
+          if (line.includes("Stage 1 wrap-up budget reached")) {
+            wrapUpFired = true;
+            releaseTurn2?.();
+          }
+        },
+      });
+
+      assert.equal(sawSubmitOnlyRejectionOnWire, true, "Finder Turn 2 exploration call must be rejected after 60% Stage 1 wrap-up");
+      assert.equal(verifierRan, true, "Stage 2 Verifier must run after Stage 1 flushes cleanly");
+      assert.equal(result.verdict, "request_changes");
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.telemetry.incompleteAgents.length, 0, "Review must complete cleanly with zero incomplete agents");
+      assert.doesNotMatch(result.summary, /Partial Review/, "Review must be complete (non-partial)");
+      assert.ok(
+        logLines.some((l) => l.includes("Stage 1 wrap-up budget reached") && l.includes("submit-only mode")),
+        `Expected Stage 1 wrap-up progress log, got:\n${logLines.join("\n")}`,
+      );
+      const finderStats = result.telemetry.agents.find((a) => a.name.startsWith("Finder"));
+      const verifierStats = result.telemetry.agents.find((a) => a.name.startsWith("Verifier"));
+      assert.equal(finderStats?.status, "completed");
+      assert.equal(verifierStats?.status, "completed");
+    } finally {
+      for (const t of pendingTimers) clearTimeout(t);
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("skips unstarted Batch 2+ Finders with fail-closed accounting when Stage 1 wrap-up fires during Batch 1, while still verifying Batch 1 findings", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    let batch1Turn = 0;
+    let batch2Requests = 0;
+    let verifierRan = false;
+    let wrapUpFired = false;
+    let releaseBatch1Turn2: (() => void) | undefined;
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        if (brief.includes("Lens 1 — Correctness")) {
+          batch1Turn += 1;
+          if (batch1Turn === 1) {
+            writeSseToolCallResponse(res, "call_b1_t1", "read_file", { path: "app.py" });
+            return;
+          }
+          if (batch1Turn === 2) {
+            let sent = false;
+            const sendBlocked = () => {
+              if (sent || res.writableEnded) return;
+              sent = true;
+              writeSseToolCallResponse(res, "call_b1_t2_blocked", "read_file", { path: "app.py" });
+            };
+            if (wrapUpFired) {
+              sendBlocked();
+            } else {
+              releaseBatch1Turn2 = sendBlocked;
+              const fallback = setTimeout(sendBlocked, 2200);
+              fallback.unref?.();
+              pendingTimers.push(fallback);
+            }
+            return;
+          }
+          writeSseToolCallResponse(res, "call_b1_submit", "submit_findings", {
+            findings: [
+              makeFinding({
+                path: "app.py",
+                start_line: 2,
+                end_line: 2,
+                severity: "important",
+                title: "Batch 1 finding on calc()",
+              }),
+            ],
+          });
+          return;
+        }
+
+        if (brief.includes("Lens 3 — Daybreak Attack-Path Security Auditor")) {
+          batch2Requests += 1;
+          writeSseToolCallResponse(res, "call_b2_unexpected", "submit_findings", { findings: [] });
+          return;
+        }
+
+        verifierRan = true;
+        writeSseToolCallResponse(res, "call_v_batch1", "submit_verification", {
+          decision: "keep",
+          confidence: 95,
+          reason: "Confirmed Batch 1 regression in app.py:2.",
+          finding: makeFinding({
+            path: "app.py",
+            start_line: 2,
+            end_line: 2,
+            severity: "important",
+            title: "Batch 1 finding on calc()",
+          }),
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Multi-batch Stage 1 wrap-up skip test",
+        prBody: "Small 1-file diff -> 2 lenses (correctness-scope, security_auditor) with finderConcurrency=1",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        level: "standard",
+        enableTriage: false,
+        finderConcurrency: 1,
+        staggerMs: 0,
+        reviewTimeoutMs: 2500,
+        onLog: (line) => {
+          if (line.includes("Stage 1 wrap-up budget reached")) {
+            wrapUpFired = true;
+            releaseBatch1Turn2?.();
+          }
+        },
+      });
+
+      assert.equal(batch2Requests, 0, "Unstarted Batch 2 Finder must NOT be launched after Stage 1 wrap-up fired");
+      assert.equal(verifierRan, true, "Stage 2 Verifier must still verify Batch 1 candidates");
+      assert.equal(result.findings.length, 1);
+      assert.ok(
+        result.telemetry.incompleteAgents.includes("Finder (security_auditor)"),
+        `Expected skipped Batch 2 Finder in incompleteAgents, got: ${result.telemetry.incompleteAgents.join(", ")}`,
+      );
+      assert.match(result.summary, /Partial Review/, "Skipping unstarted Batch 2 must preserve fail-closed Partial Review warning");
+      const skippedStats = result.telemetry.agents.find((a) => a.name === "Finder (security_auditor)");
+      assert.equal(skippedStats?.status, "failed");
+      assert.match(skippedStats?.error ?? "", /Skipped: Stage 1 wrap-up budget reached before launch/);
+    } finally {
+      for (const t of pendingTimers) clearTimeout(t);
+      server.close();
+      repo.cleanup();
+    }
+  });
+
+  it("does NOT arm or fire Stage 1 wrap-up during slow Stage 0 Triage, giving Stage 1 60% of remaining budget after Triage completes", async () => {
+    const repo = createTempGitRepo((dir) => {
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+      fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x - 1\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+      const headSha = git(dir, ["rev-parse", "HEAD"]);
+      return { baseSha, headSha };
+    });
+
+    let finderTurn = 0;
+    let finderTurn1ReadSucceeded = false;
+    let triageFinished = false;
+    let wrapUpFiredBeforeStage1 = false;
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        const messages = parsed.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+        const brief = messages[2]?.content ?? "";
+
+        if (brief.includes("Stage 0 — Dynamic Triage Orchestrator")) {
+          // Slow Triage: 900ms > 60% of reviewTimeoutMs (1400ms * 0.6 = 840ms)!
+          // Stage 1 timer MUST NOT fire during Stage 0 Triage.
+          const t = setTimeout(() => {
+            triageFinished = true;
+            if (!res.writableEnded) {
+              writeSseToolCallResponse(res, "call_triage_slow", "submit_triage", {
+                review_level: "quick",
+                is_high_risk: false,
+                rationale: "Single small file",
+                specialists: [
+                  {
+                    id: "core-logic",
+                    label: "Core Logic",
+                    focus_files: ["app.py"],
+                    focus_prompt: "Inspect app.py",
+                    is_security: false,
+                    rollouts: 1,
+                  },
+                ],
+              });
+            }
+          }, 900);
+          t.unref?.();
+          pendingTimers.push(t);
+          return;
+        }
+
+        if (brief.includes("Specialist Reviewer `core-logic`")) {
+          finderTurn += 1;
+          if (finderTurn === 1) {
+            writeSseToolCallResponse(res, "call_f_after_slow_triage", "read_file", { path: "app.py" });
+            return;
+          }
+          const readMsg = messages.find((m) => m.role === "tool" && m.tool_call_id === "call_f_after_slow_triage");
+          if (readMsg?.content?.includes("def calc(x):")) {
+            finderTurn1ReadSucceeded = true;
+          }
+          writeSseToolCallResponse(res, "call_f_done", "submit_findings", { findings: [] });
+          return;
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    try {
+      const result = await runAesotericReview({
+        repoPath: repo.dir,
+        baseSha: repo.baseSha,
+        headSha: repo.headSha,
+        prTitle: "Slow Triage does not poison Stage 1 wrap-up test",
+        prBody: "Verifies Stage 1 wrap-up timer is armed only after Stage 0 Triage finishes",
+        apiKey: "test-key",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        enableTriage: true,
+        staggerMs: 0,
+        reviewTimeoutMs: 1400,
+        onLog: (line) => {
+          if (!triageFinished && line.includes("Stage 1 wrap-up budget reached")) {
+            wrapUpFiredBeforeStage1 = true;
+          }
+        },
+      });
+
+      assert.equal(wrapUpFiredBeforeStage1, false, "Stage 1 wrap-up MUST NOT fire while Stage 0 Triage is running");
+      assert.equal(finderTurn1ReadSucceeded, true, "Stage 1 Finder must get real exploration turns after slow Stage 0 Triage");
+      assert.equal(result.verdict, "approve");
+      assert.equal(result.telemetry.incompleteAgents.length, 0);
+    } finally {
+      for (const t of pendingTimers) clearTimeout(t);
       server.close();
       repo.cleanup();
     }
