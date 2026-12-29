@@ -182,10 +182,16 @@ function startMockReviewServer(): Promise<{ baseUrl: string; close: () => void }
 describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", () => {
   it("exposes strictly OSS subcommands with ZERO server/webhook commands", () => {
     assert.equal((CLI_SUBCOMMANDS as readonly string[]).includes("serve"), false);
+    assert.equal((CLI_SUBCOMMANDS as readonly string[]).includes("account"), true);
+    assert.equal((CLI_SUBCOMMANDS as readonly string[]).includes("whoami"), true);
+    assert.equal(resolveCliSubcommand(["account"]).subcommand, "account");
+    assert.equal(resolveCliSubcommand(["whoami", "--json"]).subcommand, "whoami");
     assert.equal(resolveCliSubcommand(["review", "--uncommitted"]).subcommand, "review");
     assert.equal(resolveCliSubcommand(["--repo", "."]).subcommand, "review");
     assert.equal(resolveCliSubcommand(["security", "threat-model"]).subcommand, "security");
     assert.doesNotMatch(formatUnifiedHelp(), /webhook server|GITHUB_APP_ID/i);
+    assert.match(formatUnifiedHelp(), /account \[--json\] \[--api-key <key>\] \[--base-url <url>\]/);
+    assert.match(formatUnifiedHelp(), /whoami\s+Alias for account/);
     assert.throws(() => parsePositiveIntFlag("--pr", "0", { min: 1 }));
     assert.throws(() => parsePositiveIntFlag("--pr", "abc", { min: 1 }));
     assert.equal(parsePositiveIntFlag("--pr", "42", { min: 1 }), 42);
@@ -429,6 +435,252 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       assert.equal(codeUnk, EXIT_ERROR);
       assert.match(stderrUnk, /remote untrusted target 'pr'/i);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports `aesoteric account` and `aesoteric whoami` with credential precedence, --json, /v1/key fallback, and zero secret leakage", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-acct-cli-"));
+    const cfgPath = path.join(tmpDir, "config.json");
+    const walletAddr = "0x999900000000000000000000000000000000AaBb";
+    const secretFromConfig = "sk-cfg-secret-111122223333";
+    const secretFromEnv = "sk-env-secret-444455556666";
+    const secretFromFlag = "sk-flag-secret-777788889999";
+    const secretCapped = "sk-capped-secret-000011112222";
+    const secretInvalid = "sk-invalid-secret-333344445555";
+
+    const server = http.createServer((req, res) => {
+      const auth = req.headers.authorization;
+      if (auth === `Bearer ${secretInvalid}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Invalid or missing API key." } }));
+        return;
+      }
+
+      if (auth === `Bearer ${secretCapped}`) {
+        if (req.url === "/v1/account") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: "Account inspection details require an uncapped API key.",
+                code: "insufficient_key_permissions",
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/key") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              data: {
+                label: "ci-capped",
+                key_hint: "2222",
+                usage: 3.5,
+                limit: 10.0,
+                limit_remaining: 6.5,
+                is_free_tier: false,
+                can_spend: true,
+                spend_blocked_reason: null,
+                remaining_usd: 6.5,
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      if (req.url === "/v1/account") {
+        res.writeHead(200, { "content-type": "application/json" });
+        if (auth === `Bearer ${secretFromConfig}`) {
+          res.end(
+            JSON.stringify({
+              data: {
+                account: { slug: "wallet-cfg", type: "wallet", suspended: false, is_free_tier: true },
+                key: { label: "cfg-key", key_hint: "3333" },
+                staking: {
+                  wallet: walletAddr,
+                  staked_aikek: 0,
+                  usd_per_aikek_per_day: 1,
+                  daily_allowance_usd: 0,
+                  allowance_remaining_usd: 0,
+                  allowance_used_usd: 0,
+                  indexed_through: "2026-12-29T13:00:00Z",
+                },
+                billing: {
+                  can_spend: false,
+                  spend_blocked_reason: "no_stake",
+                  remaining_usd: 0,
+                  credit_usd: 0,
+                  pay_as_you_go: false,
+                },
+              },
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            data: {
+              account: {
+                slug: auth === `Bearer ${secretFromFlag}` ? "from-flag" : "from-env",
+                type: "email",
+                suspended: false,
+                is_free_tier: false,
+              },
+              key: {
+                label: auth === `Bearer ${secretFromFlag}` ? "flag-key" : "env-key",
+                key_hint: auth === `Bearer ${secretFromFlag}` ? "9999" : "6666",
+              },
+              staking: {
+                wallet: null,
+                staked_aikek: 0,
+                usd_per_aikek_per_day: 1,
+                daily_allowance_usd: 0,
+                allowance_remaining_usd: 0,
+                allowance_used_usd: 0,
+                indexed_through: null,
+              },
+              billing: {
+                can_spend: true,
+                spend_blocked_reason: null,
+                remaining_usd: 42.25,
+                credit_usd: 10.0,
+                pay_as_you_go: true,
+              },
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address() as { port: number };
+    const originUrl = `http://127.0.0.1:${addr.port}`;
+    const origKey = process.env.AESOTERIC_API_KEY;
+    const origBase = process.env.AESOTERIC_BASE_URL;
+
+    try {
+      // 1. Missing API key fails cleanly with actionable hint
+      delete process.env.AESOTERIC_API_KEY;
+      delete process.env.AESOTERIC_BASE_URL;
+      let missingErr = "";
+      const missingCode = await runCli(["account", "--config", cfgPath], {
+        io: { stdout: () => {}, stderr: (s) => (missingErr += s) },
+      });
+      assert.equal(missingCode, EXIT_ERROR);
+      assert.match(missingErr, /Run 'aesoteric login --api-key <key>' or set AESOTERIC_API_KEY/);
+
+      // 2. Help works for both account and whoami
+      let helpOut = "";
+      assert.equal(
+        await runCli(["whoami", "--help"], { io: { stdout: (s) => (helpOut += s), stderr: () => {} } }),
+        EXIT_OK,
+      );
+      assert.match(helpOut, /aesoteric account \[--json\] \[--api-key <key>\] \[--base-url <url>\]/);
+      assert.match(helpOut, /aesoteric whoami\s+\(alias for account\)/);
+
+      // 3. Config file credentials + base URL without /v1 + unstaked wallet no_stake guidance
+      saveCliConfig({ apiKey: secretFromConfig, baseUrl: originUrl }, cfgPath);
+      let cfgOut = "";
+      const cfgCode = await runCli(["account", "--config", cfgPath], {
+        io: { stdout: (s) => (cfgOut += s), stderr: () => {} },
+      });
+      assert.equal(cfgCode, EXIT_OK);
+      assert.match(cfgOut, /wallet-cfg \(wallet, tier: Free, status: active\)/);
+      assert.match(cfgOut, /cfg-key \(\.\.\.3333\) — uncapped/);
+      assert.match(cfgOut, new RegExp(`No AIKEK staked on ${walletAddr}`));
+      assert.doesNotMatch(cfgOut, new RegExp(secretFromConfig));
+
+      // 3b. Explicit empty --api-key "" or --base-url "" must fail instead of falling back to config/env
+      let emptyKeyErr = "";
+      assert.equal(
+        await runCli(["account", "--api-key", "", "--config", cfgPath], {
+          io: { stdout: () => {}, stderr: (s) => (emptyKeyErr += s) },
+        }),
+        EXIT_ERROR,
+      );
+      assert.match(emptyKeyErr, /Invalid --api-key: value must not be empty/);
+
+      let emptyUrlErr = "";
+      assert.equal(
+        await runCli(["account", "--base-url", "   ", "--config", cfgPath], {
+          io: { stdout: () => {}, stderr: (s) => (emptyUrlErr += s) },
+        }),
+        EXIT_ERROR,
+      );
+      assert.match(emptyUrlErr, /Invalid --base-url: value must not be empty/);
+
+      // 4. Env overrides config; `whoami` alias matches `account`
+      process.env.AESOTERIC_API_KEY = secretFromEnv;
+      let whoamiOut = "";
+      const whoamiCode = await runCli(["whoami", "--config", cfgPath], {
+        io: { stdout: (s) => (whoamiOut += s), stderr: () => {} },
+      });
+      assert.equal(whoamiCode, EXIT_OK);
+      assert.match(whoamiOut, /from-env \(email, tier: Paid, status: active\)/);
+      assert.doesNotMatch(whoamiOut, new RegExp(secretFromEnv));
+
+      // 5. --api-key flag overrides env + --json mode has zero raw API key
+      let jsonOut = "";
+      const jsonCode = await runCli(
+        ["account", "--json", "--api-key", secretFromFlag, "--base-url", `${originUrl}/v1`, "--config", cfgPath],
+        { io: { stdout: (s) => (jsonOut += s), stderr: () => {} } },
+      );
+      assert.equal(jsonCode, EXIT_OK);
+      assert.doesNotMatch(jsonOut, new RegExp(secretFromFlag));
+      const parsedJson = JSON.parse(jsonOut) as {
+        source: string;
+        data: { account: { slug: string } };
+      };
+      assert.equal(parsedJson.source, "account");
+      assert.equal(parsedJson.data.account.slug, "from-flag");
+
+      // 6. 403 capped-key fallback to /v1/key in both human and --json modes
+      let cappedText = "";
+      const cappedCode = await runCli(
+        ["account", "--api-key", secretCapped, "--base-url", `${originUrl}/v1`, "--config", cfgPath],
+        { io: { stdout: (s) => (cappedText += s), stderr: () => {} } },
+      );
+      assert.equal(cappedCode, EXIT_OK);
+      assert.match(cappedText, /budget-capped/i);
+      assert.doesNotMatch(cappedText, /Account:\s+\(unknown\)/);
+      assert.match(cappedText, /ci-capped \(\.\.\.2222\) — limit: \$10\.00 \(\$6\.50 remaining, \$3\.50 used\)/);
+      assert.doesNotMatch(cappedText, new RegExp(secretCapped));
+
+      let cappedJson = "";
+      assert.equal(
+        await runCli(
+          ["whoami", "--json", "--api-key", secretCapped, "--base-url", `${originUrl}/v1`, "--config", cfgPath],
+          { io: { stdout: (s) => (cappedJson += s), stderr: () => {} } },
+        ),
+        EXIT_OK,
+      );
+      const parsedCapped = JSON.parse(cappedJson) as { source: string; fallback_reason: string };
+      assert.equal(parsedCapped.source, "key");
+      assert.equal(parsedCapped.fallback_reason, "capped_key");
+      assert.doesNotMatch(cappedJson, new RegExp(secretCapped));
+
+      // 7. 401 invalid key returns crisp error with zero secret leak
+      let invalidErr = "";
+      const invalidCode = await runCli(
+        ["account", "--api-key", secretInvalid, "--base-url", `${originUrl}/v1`, "--config", cfgPath],
+        { io: { stdout: () => {}, stderr: (s) => (invalidErr += s) } },
+      );
+      assert.equal(invalidCode, EXIT_ERROR);
+      assert.match(invalidErr, /Invalid or revoked API key/);
+      assert.doesNotMatch(invalidErr, new RegExp(secretInvalid));
+    } finally {
+      if (origKey === undefined) delete process.env.AESOTERIC_API_KEY;
+      else process.env.AESOTERIC_API_KEY = origKey;
+      if (origBase === undefined) delete process.env.AESOTERIC_BASE_URL;
+      else process.env.AESOTERIC_BASE_URL = origBase;
+      await new Promise<void>((r) => server.close(() => r()));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
