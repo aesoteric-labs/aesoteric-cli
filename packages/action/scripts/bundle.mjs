@@ -45,6 +45,7 @@ const preserveEarendilInitPlugin = {
 };
 
 await build({
+  absWorkingDir: pkgDir,
   entryPoints: [path.join(pkgDir, "src", "bin.ts")],
   outfile,
   bundle: true,

@@ -33,7 +33,7 @@ export interface ReviewRequest {
   maxTurnsFinder?: number;
   maxTurnsVerifier?: number;
   maxTokensPerTurn?: number;
-  /** Optional max output tokens cap for submit-only turns (default 8192; applied without changing thinkingLevel). */
+  /** Optional max output tokens cap for submit-only turns (default 32768; applied without changing thinkingLevel). */
   submitOnlyMaxTokens?: number;
   temperature?: number;
   topP?: number;
@@ -113,6 +113,8 @@ import {
   readConversationTurnMetrics,
   readConversationUsage,
   resolveFinderMaxTurns,
+  resolveFinderSoftWrapUpAfterTurns,
+  resolveVerifierSoftWrapUpAfterTurns,
   summarizeUsageState,
   withEphemeralHarness,
 } from "../../core/runtime/models.js";
@@ -153,7 +155,7 @@ export const SMALL_DIFF_MAX_LINES = 150;
 export const SMALL_DIFF_MAX_TOTAL_FINDERS = DEFAULT_MAX_TOTAL_FINDERS;
 export const STAGE1_WRAP_UP_BUDGET_FRACTION = 0.65;
 export const STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.8;
-export const STAGE2_WRAP_UP_BUDGET_FRACTION = 0.85;
+export const STAGE2_WRAP_UP_BUDGET_FRACTION = 0.65;
 
 /**
  * @deprecated Retained for API backwards compatibility only. The review pipeline no longer
@@ -511,8 +513,12 @@ export function expandTriageSpecialistsToFinders(
   const normalizedRequested = options.requestedLevel
     ? normalizeReviewLevelSetting(options.requestedLevel)
     : undefined;
-  const effectiveLevel: ResolvedReviewLevel =
+  const rawEffectiveLevel: ResolvedReviewLevel =
     normalizedRequested && normalizedRequested !== "auto" ? normalizedRequested : triage.review_level;
+  const effectiveLevel: ResolvedReviewLevel =
+    (!normalizedRequested || normalizedRequested === "auto") && rawEffectiveLevel === "quick"
+      ? "standard"
+      : rawEffectiveLevel;
 
   const specialistCap = Math.min(5, maxTotalFinders);
   let specialists = triage.specialists.slice(0, specialistCap);
@@ -1158,6 +1164,7 @@ interface TriageTaskInput {
   thinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
   maxTurns: number;
   inlineOnly: boolean;
+  allowQuick: boolean;
   requestId: string;
 }
 
@@ -1174,6 +1181,7 @@ interface FinderTaskInput {
   brief: string;
   thinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
   maxTurns: number;
+  softWrapUpAfterTurns: number;
   waitForPrewarm: boolean;
   prewarmFallbackMs: number;
   isPrewarmLeader: boolean;
@@ -1701,14 +1709,14 @@ export async function runAesotericReview(
   const explicitFinderMaxTurns =
     request.maxTurnsFinder !== undefined ? Math.max(1, Math.floor(request.maxTurnsFinder)) : undefined;
   const maxTurnsVerifier = request.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER;
-  const softWrapUpAfterTurns =
+  const explicitSoftWrapUpAfterTurns =
     request.softWrapUpAfterTurns !== undefined
       ? Math.max(0, Math.floor(request.softWrapUpAfterTurns))
-      : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS;
-  const verifierSoftWrapUpAfterTurns =
-    request.verifierSoftWrapUpAfterTurns !== undefined
-      ? Math.max(0, Math.floor(request.verifierSoftWrapUpAfterTurns))
       : undefined;
+  const effectiveVerifierSoftWrapUpAfterTurns = resolveVerifierSoftWrapUpAfterTurns(
+    maxTurnsVerifier,
+    request.verifierSoftWrapUpAfterTurns,
+  );
   const maxTokensPerTurn = request.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS;
   const requestedSubmitOnlyMaxTokens =
     request.submitOnlyMaxTokens !== undefined &&
@@ -1951,8 +1959,8 @@ export async function runAesotericReview(
     headSha: snapshot.headSha,
     sharedSystemPrompt,
     githubContext: request.githubContext,
-    softWrapUpAfterTurns,
-    ...(verifierSoftWrapUpAfterTurns !== undefined ? { verifierSoftWrapUpAfterTurns } : {}),
+    softWrapUpAfterTurns: explicitSoftWrapUpAfterTurns ?? DEFAULT_SOFT_WRAP_UP_AFTER_TURNS,
+    verifierSoftWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
     onTurnProgress: ({ conversationId, turn, toolName, softWrapUpTriggered, submitOnly }) => {
       const meta = conversationMeta.get(conversationId);
       const label = meta?.label ?? `Agent`;
@@ -1990,7 +1998,7 @@ export async function runAesotericReview(
   //   * 65% of remaining reviewTimeoutMs budget -> switch active Finders to submit-only mode (with submitOnlyMaxTokens cap)
   //   * 80% of remaining reviewTimeoutMs budget -> hard-abort any straggler Finder via its own per-Finder AbortController
   //     (never touching the global review abort controller), guaranteeing >=20% of remaining budget for Stage 2 Verifiers!
-  // - Stage 2 timer is armed ONLY when Stage 2 launches (clusters.length > 0), at 85% of the remaining
+  // - Stage 2 timer is armed ONLY when Stage 2 launches (clusters.length > 0), at 65% of the remaining
   //   reviewTimeoutMs budget, switching active Verifiers to submit-only mode before soft timeout.
   let timeoutArmedAt: number | undefined;
   let stage1Completed = false;
@@ -2173,7 +2181,10 @@ export async function runAesotericReview(
             }
             partialState.triageConversationId = convId;
             conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" });
-            registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
+            registerTriageConversation(convId, {
+              inlineOnly: task.input.inlineOnly,
+              allowQuick: task.input.allowQuick,
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
@@ -2309,7 +2320,9 @@ export async function runAesotericReview(
                 },
               });
               conversationMeta.set(convId, { stage: "finder", label: agentLabel });
-              registerFinderConversation(convId);
+              registerFinderConversation(convId, {
+                softWrapUpAfterTurns: task.input.softWrapUpAfterTurns,
+              });
               if (stage1CutoffTriggered && !stage1Completed && !isStopped()) {
                 const sec = stage1CutoffSec ?? 1;
                 finderAbortedByCutoffSec = sec;
@@ -2414,7 +2427,9 @@ export async function runAesotericReview(
               partialState.startedVerifierConversations.set(cluster.clusterId, convId);
               activeVerifierConversations.add(convId);
               conversationMeta.set(convId, { stage: "verifier", label: agentLabel });
-              registerCandidateVerifierConversation(convId, cluster.primary);
+              registerCandidateVerifierConversation(convId, cluster.primary, {
+                softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
+              });
               if (stage2WrapUpTriggered && !stage2Completed && !isStopped()) {
                 enterSubmitOnlyMode(convId, "submit_verification");
               }
@@ -2489,7 +2504,9 @@ export async function runAesotericReview(
             }
             partialState.startedTieBreakerConversations.set(cluster.clusterId, convId);
             conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel });
-            registerCandidateVerifierConversation(convId, cluster.primary);
+            registerCandidateVerifierConversation(convId, cluster.primary, {
+              softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
@@ -2590,6 +2607,7 @@ export async function runAesotericReview(
                 thinkingLevel: task.input.triageThinkingLevel,
                 maxTurns: task.input.triageMaxTurns,
                 inlineOnly: task.input.triageInlineOnly,
+                allowQuick: task.input.requestedLevel === "quick",
                 requestId: `${task.input.reviewRunId}:triage`,
               },
               { ownership: { kind: "task", taskId: task.id } },
@@ -2618,6 +2636,11 @@ export async function runAesotericReview(
           triageCtx.reviewLevel,
           task.input.explicitFinderMaxTurns,
         );
+        const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+          triageCtx.reviewLevel,
+          finderMaxTurns,
+          explicitSoftWrapUpAfterTurns,
+        );
         partialState.triageStatus = triageCtx.triageStatus;
         partialState.reviewLevel = triageCtx.reviewLevel;
         partialState.reviewLevelReason = triageCtx.reviewLevelReason;
@@ -2643,6 +2666,7 @@ export async function runAesotericReview(
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
                 maxTurns: finderMaxTurns,
+                softWrapUpAfterTurns: finderSoftWrapUp,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -2741,6 +2765,11 @@ export async function runAesotericReview(
           triageCtx.reviewLevel,
           task.input.explicitFinderMaxTurns,
         );
+        const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+          triageCtx.reviewLevel,
+          finderMaxTurns,
+          explicitSoftWrapUpAfterTurns,
+        );
         partialState.triageResult = triageCtx.triageResult;
         partialState.triageStatus = triageCtx.triageStatus;
         partialState.triageDurationMs = triageCtx.triageDurationMs;
@@ -2768,6 +2797,7 @@ export async function runAesotericReview(
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
                 maxTurns: finderMaxTurns,
+                softWrapUpAfterTurns: finderSoftWrapUp,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -2823,6 +2853,11 @@ export async function runAesotericReview(
             cp.triageCtx.reviewLevel,
             task.input.explicitFinderMaxTurns,
           );
+          const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+            cp.triageCtx.reviewLevel,
+            finderMaxTurns,
+            explicitSoftWrapUpAfterTurns,
+          );
           const batchEnd = Math.min(cp.nextIndex + task.input.finderConcurrency, cp.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             const activeTaskIds: TaskId<FinderTaskOutput>[] = [];
@@ -2836,6 +2871,7 @@ export async function runAesotericReview(
                   brief: spec.brief,
                   thinkingLevel: task.input.finderThinkingLevel,
                   maxTurns: finderMaxTurns,
+                  softWrapUpAfterTurns: finderSoftWrapUp,
                   waitForPrewarm: false,
                   prewarmFallbackMs: task.input.prewarmFallbackMs,
                   isPrewarmLeader: false,

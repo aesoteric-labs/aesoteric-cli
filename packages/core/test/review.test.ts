@@ -21,6 +21,7 @@ import {
   DEFAULT_MIN_CONFIDENCE,
   DEFAULT_PER_TURN_TIMEOUT_MS,
   DEFAULT_REVIEW_TIMEOUT_MS,
+  DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL,
   DEFAULT_STREAM_TIMEOUT_MS,
   DEFAULT_SUBMIT_ONLY_MAX_TOKENS,
   DEFAULT_TEMPERATURE,
@@ -74,6 +75,8 @@ import {
   readTargetSnippetForCluster,
   renderReviewMarkdown,
   resolveFinderMaxTurns,
+  resolveFinderSoftWrapUpAfterTurns,
+  resolveVerifierSoftWrapUpAfterTurns,
   runAesotericReview,
   runStaticAnalysis,
   selectFinderLenses,
@@ -213,7 +216,18 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
     assert.equal(resolveFinderMaxTurns("deep", 16), 16);
     assert.equal(DEFAULT_MAX_TURNS_VERIFIER, 12);
     assert.equal(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, 12);
+    assert.deepEqual(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL, { quick: 8, standard: 12, deep: 20 });
     assert.equal(DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, 6);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("quick", 12), 8);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("standard", 20), 12);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("deep", 30), 20);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("ultra", 30), 20);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("standard", 5), 3);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("quick", 4), 2);
+    assert.equal(resolveFinderSoftWrapUpAfterTurns("standard", 20, 0), 0);
+    assert.equal(resolveVerifierSoftWrapUpAfterTurns(12), 6);
+    assert.equal(resolveVerifierSoftWrapUpAfterTurns(4), 2);
+    assert.equal(resolveVerifierSoftWrapUpAfterTurns(12, 0), 0);
     assert.equal(DEFAULT_SUBMIT_ONLY_MAX_TOKENS, 32_768);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE, 4);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE_INLINE, 2);
@@ -329,6 +343,34 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
       expandedStandardLowRisk.runs.map((r) => r.lens),
       ["core", "sec"],
     );
+
+    // Under level="auto" (or omitted), even if Triage emits review_level="quick", effectiveLevel promotes to "standard"!
+    const promotedFromQuickAuto = expandTriageSpecialistsToFinders(
+      {
+        review_level: "quick",
+        is_high_risk: false,
+        rationale: "Triage tried to downgrade to quick",
+        specialists: [
+          { id: "core", label: "Core", focus_files: [], focus_prompt: "Core", is_security: true, rollouts: 1 },
+        ],
+      },
+      { requestedLevel: "auto" },
+    );
+    assert.equal(promotedFromQuickAuto.effectiveLevel, "standard");
+
+    // Explicit requestedLevel="quick" still honors quick
+    const explicitQuick = expandTriageSpecialistsToFinders(
+      {
+        review_level: "quick",
+        is_high_risk: false,
+        rationale: "Explicit quick opt-in",
+        specialists: [
+          { id: "core", label: "Core", focus_files: [], focus_prompt: "Core", is_security: false, rollouts: 1 },
+        ],
+      },
+      { requestedLevel: "quick" },
+    );
+    assert.equal(explicitQuick.effectiveLevel, "quick");
   });
 
   it("includes parallel tool-batching and convergence discipline across Triage, Finders, Verifiers, and Tie-Breakers", () => {
@@ -1410,9 +1452,9 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         userMessages.push(prefixText);
         if (briefText.includes("Stage 0 — Dynamic Triage Orchestrator")) {
           writeSseToolCallResponse(res, "call_t_big", "submit_triage", {
-            review_level: "quick",
+            review_level: "standard",
             is_high_risk: false,
-            rationale: "Single quick check",
+            rationale: "Single standard check",
             specialists: [
               {
                 id: "core-check",
@@ -2143,7 +2185,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
             assert.ok(toolMsg?.content?.includes(TRIAGE_INLINE_ONLY_ERROR));
             sawInlineGuardErrorOnWire = true;
             writeSseToolCallResponse(res, "call_triage_submit", "submit_triage", {
-              review_level: "quick",
+              review_level: "standard",
               is_high_risk: false,
               rationale: "Tiny 1-line helper update",
               specialists: [
@@ -2152,7 +2194,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
                   label: "Core Check",
                   focus_files: ["app.py"],
                   focus_prompt: "Check calc() change.",
-                  is_security: false,
+                  is_security: true,
                   rollouts: 1,
                 },
               ],
@@ -2206,7 +2248,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
             if (lastMsg?.role === "user" && lastMsg.content?.includes("STOP reading files immediately")) {
               sawNudgeAfterTurn2 = true;
               writeSseToolCallResponse(res, "call_triage_after_nudge", "submit_triage", {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Submitted on nudge after 2-turn inline cap",
                 specialists: [
@@ -2215,7 +2257,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
                     label: "Core Check",
                     focus_files: ["app.py"],
                     focus_prompt: "Check calc().",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -2275,7 +2317,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
             assert.ok(toolMsgs[0].content?.includes("return x + 2"));
             sawValidGitDiffOnWire = true;
             writeSseToolCallResponse(res, "call_manifest_submit", "submit_triage", {
-              review_level: "quick",
+              review_level: "standard",
               is_high_risk: false,
               rationale: "Inspected app.py diff on demand",
               specialists: [
@@ -2284,7 +2326,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
                   label: "Core Check",
                   focus_files: ["app.py"],
                   focus_prompt: "Check calc().",
-                  is_security: false,
+                  is_security: true,
                   rollouts: 1,
                 },
               ],
@@ -2544,7 +2586,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         if (brief.includes("Stage 0 — Dynamic Triage Orchestrator")) {
           capturedRequests.push({ stage: "triage", system, userPrefix, brief });
           writeSseToolCallResponse(res, "call_triage", "submit_triage", {
-            review_level: "quick",
+            review_level: "standard",
             is_high_risk: false,
             rationale: "Single small file",
             specialists: [
@@ -2553,7 +2595,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
                 label: "Core Logic",
                 focus_files: ["app.py"],
                 focus_prompt: "Check calc math",
-                is_security: false,
+                is_security: true,
                 rollouts: 1,
               },
             ],
@@ -2969,8 +3011,37 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
 
       const triageConvId = "conv-submit-only-triage" as never;
       bundle.registerTriageConversation(triageConvId, { inlineOnly: false });
-      bundle.enableSubmitOnlyMode(triageConvId, "submit_triage");
       const submitTriageTool = bundle.extension.tools!.find((t) => t.name === "submit_triage")!;
+      // Without allowQuick=true, submit_triage rejects review_level="quick"
+      const rejectedQuickRes = await submitTriageTool.execute(
+        {
+          review_level: "quick",
+          is_high_risk: false,
+          rationale: "Attempted quick downgrade without opt-in",
+          specialists: [
+            {
+              id: "core",
+              label: "Core",
+              focus_files: ["app.py"],
+              focus_prompt: "Check calc",
+              is_security: false,
+              rollouts: 1,
+            },
+          ],
+        } as never,
+        { conversationId: triageConvId } as never,
+        undefined as never,
+      );
+      assert.equal(rejectedQuickRes.isError, true, "submit_triage must reject quick when allowQuick is false");
+      const firstRejectedBlock = rejectedQuickRes.output?.[0];
+      assert.match(
+        firstRejectedBlock && firstRejectedBlock.type === "text" ? firstRejectedBlock.text : "",
+        /explicitly requested via --level quick/,
+      );
+
+      // Register with allowQuick=true and verify submit_triage succeeds even in submit-only mode
+      bundle.registerTriageConversation(triageConvId, { allowQuick: true });
+      bundle.enableSubmitOnlyMode(triageConvId, "submit_triage");
       const triageTermRes = await submitTriageTool.execute(
         {
           review_level: "quick",
@@ -3569,7 +3640,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
             triageFinished = true;
             if (!res.writableEnded) {
               writeSseToolCallResponse(res, "call_triage_slow", "submit_triage", {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Single small file",
                 specialists: [
@@ -3578,7 +3649,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
                     label: "Core Logic",
                     focus_files: ["app.py"],
                     focus_prompt: "Inspect app.py",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -3882,7 +3953,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
     assert.deepEqual(input.map((c) => c.clusterId), originalOrder, "prioritizeCandidateClusters must not mutate input array");
   });
 
-  it("proactively switches active Verifiers to submit-only mode at 75% of remaining Stage 2 budget and skips unstarted Batch 2 Verifiers fail-closed", async () => {
+  it("proactively switches active Verifiers to submit-only mode at 65% of remaining Stage 2 budget and skips unstarted Batch 2 Verifiers fail-closed", async () => {
     const repo = createTempGitRepo((dir) => {
       fs.writeFileSync(path.join(dir, "a.py"), "def a():\n    return 1\n");
       fs.writeFileSync(path.join(dir, "b.py"), "def b():\n    return 1\n");
@@ -4149,7 +4220,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
   it("rebalances Stage 1 wrap-up to 65% and hard-aborts straggler Finders at 80% via per-Finder AbortController, advancing completed Finders' candidates immediately to Stage 2", async () => {
     assert.equal(STAGE1_WRAP_UP_BUDGET_FRACTION, 0.65);
     assert.equal(STAGE1_HARD_CUTOFF_BUDGET_FRACTION, 0.8);
-    assert.equal(STAGE2_WRAP_UP_BUDGET_FRACTION, 0.85);
+    assert.equal(STAGE2_WRAP_UP_BUDGET_FRACTION, 0.65);
 
     const repo = createTempGitRepo((dir) => {
       fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");

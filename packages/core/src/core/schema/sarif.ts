@@ -203,7 +203,7 @@ export function serializeToSarif(
         tool: {
           driver: {
             name: options.toolName ?? "Aesoteric",
-            version: options.toolVersion ?? "0.1.0",
+            version: options.toolVersion ?? "1.1.0",
             informationUri: options.informationUri ?? "https://aesoteric.ai",
             rules,
           },

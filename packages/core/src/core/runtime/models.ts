@@ -65,6 +65,11 @@ export const DEFAULT_MAX_TURNS_FINDER_BY_LEVEL: Readonly<Record<ResolvedReviewLe
 };
 export const DEFAULT_MAX_TURNS_VERIFIER = 12;
 export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 12;
+export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL: Readonly<Record<ResolvedReviewLevel, number>> = {
+  quick: 8,
+  standard: 12,
+  deep: 20,
+};
 export const DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 6;
 export const DEFAULT_MIN_CONFIDENCE = 80;
 export const DEFAULT_FINDER_CONCURRENCY = 3;
@@ -79,6 +84,32 @@ export function resolveFinderMaxTurns(
   }
   const normalized: ResolvedReviewLevel = level === "ultra" ? "deep" : level;
   return DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[normalized] ?? DEFAULT_MAX_TURNS_FINDER;
+}
+
+export function resolveFinderSoftWrapUpAfterTurns(
+  level: ResolvedReviewLevel | "ultra",
+  finderMaxTurns: number,
+  explicitSoftWrapUp?: number,
+): number {
+  const normalized: ResolvedReviewLevel = level === "ultra" ? "deep" : level;
+  const configured =
+    explicitSoftWrapUp !== undefined
+      ? Math.max(0, Math.floor(explicitSoftWrapUp))
+      : (DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL[normalized] ?? DEFAULT_SOFT_WRAP_UP_AFTER_TURNS);
+  if (configured <= 0) return 0;
+  return Math.min(configured, Math.max(1, Math.floor(finderMaxTurns) - 2));
+}
+
+export function resolveVerifierSoftWrapUpAfterTurns(
+  verifierMaxTurns: number,
+  explicitVerifierSoftWrapUp?: number,
+): number {
+  const configured =
+    explicitVerifierSoftWrapUp !== undefined
+      ? Math.max(0, Math.floor(explicitVerifierSoftWrapUp))
+      : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS;
+  if (configured <= 0) return 0;
+  return Math.min(configured, Math.max(1, Math.floor(verifierMaxTurns) - 2));
 }
 
 export function mapEffortToThinkingLevel(effort: ReasoningEffort): ModelThinkingLevel {

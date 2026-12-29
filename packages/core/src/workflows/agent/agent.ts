@@ -327,15 +327,17 @@ export async function runAgentWorkflow(
         });
       }, context);
 
+      if (request.abortSignal?.aborted) {
+        throw request.abortSignal.reason instanceof Error
+          ? request.abortSignal.reason
+          : new Error("Agent workflow aborted before submit");
+      }
+
       const onAbort = () => {
         void root.abort(context).catch(() => {});
       };
       if (request.abortSignal) {
-        if (request.abortSignal.aborted) {
-          onAbort();
-        } else {
-          request.abortSignal.addEventListener("abort", onAbort, { once: true });
-        }
+        request.abortSignal.addEventListener("abort", onAbort, { once: true });
       }
 
       let settled;

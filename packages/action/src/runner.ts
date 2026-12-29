@@ -463,6 +463,11 @@ export async function runAesotericAction(
         `, timeout=${timeoutMinutes}m [soft-deadline=${(reviewTimeoutMs / 1000).toFixed(0)}s]` +
         `, extraInstructions=${Boolean(extraInstructions)})`,
     );
+    if (inputs.writeMode) {
+      logProgress(
+        `WARNING: write_mode=true is ignored in read-only review mode (set mode: agent explicitly for write-authorized PR automation).`,
+      );
+    }
 
     const reviewOut = await runReviewWorkflow({
       source,
@@ -651,21 +656,26 @@ export async function runAesotericAction(
   );
 
   try {
-    const agentOut = await runAgentWorkflow({
-      repoPath: ctx.repoPath,
-      prompt: taskPrompt,
-      untrustedContext,
-      writeAuthorization: gate.writeAuthorization,
-      allowBash: Boolean(gate.writeAuthorization && inputs.allowBash),
-      jsonSchema: inputs.jsonSchema,
-      maxTurns: effectiveAgentMaxTurns,
-      apiKey: inputs.apiKey,
-      baseUrl: inputs.baseUrl,
-      modelId: inputs.model,
-      effort: inputs.effort,
-      strictZdr: inputs.strictZdr,
-      abortSignal: combinedAgentSignal,
-    });
+    let agentOut;
+    try {
+      agentOut = await runAgentWorkflow({
+        repoPath: ctx.repoPath,
+        prompt: taskPrompt,
+        untrustedContext,
+        writeAuthorization: gate.writeAuthorization,
+        allowBash: Boolean(gate.writeAuthorization && inputs.allowBash),
+        jsonSchema: inputs.jsonSchema,
+        maxTurns: effectiveAgentMaxTurns,
+        apiKey: inputs.apiKey,
+        baseUrl: inputs.baseUrl,
+        modelId: inputs.model,
+        effort: inputs.effort,
+        strictZdr: inputs.strictZdr,
+        abortSignal: combinedAgentSignal,
+      });
+    } finally {
+      clearTimeout(agentTimeoutTimer);
+    }
     logProgress(
       `${detected.mode} mode completed (turns=${agentOut.turnsCount ?? 0}, toolCalls=${agentOut.toolCallsCount ?? 0})`,
     );
@@ -763,7 +773,5 @@ export async function runAesotericAction(
         });
     }
     throw new Error(safeErr);
-  } finally {
-    clearTimeout(agentTimeoutTimer);
   }
 }

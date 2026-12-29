@@ -42679,7 +42679,7 @@ function serializeToSarif(findings, options = {}) {
         tool: {
           driver: {
             name: options.toolName ?? "Aesoteric",
-            version: options.toolVersion ?? "0.1.0",
+            version: options.toolVersion ?? "1.1.0",
             informationUri: options.informationUri ?? "https://aesoteric.ai",
             rules
           }
@@ -54938,9 +54938,21 @@ var DEFAULT_MAX_TURNS_FINDER = 20, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
   quick: 12,
   standard: 20,
   deep: 30
-}, DEFAULT_MAX_TURNS_VERIFIER = 12, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 12, DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 6, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 4;
+}, DEFAULT_MAX_TURNS_VERIFIER = 12, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 12, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL = {
+  quick: 8,
+  standard: 12,
+  deep: 20
+}, DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 6, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 4;
 function resolveFinderMaxTurns(level, explicitMaxTurns) {
   return explicitMaxTurns !== void 0 ? Math.max(1, Math.floor(explicitMaxTurns)) : DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level === "ultra" ? "deep" : level] ?? DEFAULT_MAX_TURNS_FINDER;
+}
+function resolveFinderSoftWrapUpAfterTurns(level, finderMaxTurns, explicitSoftWrapUp) {
+  let configured = explicitSoftWrapUp !== void 0 ? Math.max(0, Math.floor(explicitSoftWrapUp)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS_BY_LEVEL[level === "ultra" ? "deep" : level] ?? DEFAULT_SOFT_WRAP_UP_AFTER_TURNS;
+  return configured <= 0 ? 0 : Math.min(configured, Math.max(1, Math.floor(finderMaxTurns) - 2));
+}
+function resolveVerifierSoftWrapUpAfterTurns(verifierMaxTurns, explicitVerifierSoftWrapUp) {
+  let configured = explicitVerifierSoftWrapUp !== void 0 ? Math.max(0, Math.floor(explicitVerifierSoftWrapUp)) : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS;
+  return configured <= 0 ? 0 : Math.min(configured, Math.max(1, Math.floor(verifierMaxTurns) - 2));
 }
 function mapEffortToThinkingLevel(effort) {
   return effort === "none" ? "off" : effort;
@@ -56198,7 +56210,7 @@ var AttackPathSchema = obj({
   })
 }), SubmitTriageParams = obj({
   review_level: oneOf(["quick", "standard", "deep"], {
-    description: "Resolved review depth: 'quick' (tiny low-risk), 'standard' (normal PR), or 'deep' (large or high-risk PR)"
+    description: "Resolved review depth: 'standard' (normal PR), 'deep' (large or high-risk PR), or 'quick' (ONLY permitted when explicitly requested via --level quick)"
   }),
   is_high_risk: bool({
     description: "True if this PR touches security-critical, auth/tenant, billing/settlement/staking, router, crypto, migrations, deploy/K8s/CI, or subtle high-blast-radius code"
@@ -56318,8 +56330,8 @@ function formatVerifierSoftWrapUpNote(completedTurns) {
   return `[Review Pacing] You have completed ${completedTurns} verification turns. Keep reasoning brief (a few sentences) and call submit_verification immediately with your concise keep/drop decision, calibrated confidence (0-100), and code-backed reason \u2014 avoid drifting into unrelated modules.`;
 }
 function createReviewExtension(params) {
-  let repoRealPath = fs11.realpathSync(params.repoPath), defaultBase = assertSafeGitRef(params.baseSha, "baseSha"), defaultHead = assertSafeGitRef(params.headSha, "headSha"), softWrapUpAfterTurns = params.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = params.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.verifierSoftWrapUpAfterTurns)) : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, triageSubmissions = /* @__PURE__ */ new Map(), submissions = /* @__PURE__ */ new Map(), verifications = /* @__PURE__ */ new Map(), triageConversations = /* @__PURE__ */ new Set(), triageInlineOnly = /* @__PURE__ */ new Set(), submitOnlyConversations = /* @__PURE__ */ new Map(), finderConversations = /* @__PURE__ */ new Set(), candidateVerifierFallbacks = /* @__PURE__ */ new Map(), verifierCandidateCounts = /* @__PURE__ */ new Map(), registerTriageConversation = (conversationId, options) => {
-    triageConversations.add(conversationId), options?.inlineOnly && triageInlineOnly.add(conversationId);
+  let repoRealPath = fs11.realpathSync(params.repoPath), defaultBase = assertSafeGitRef(params.baseSha, "baseSha"), defaultHead = assertSafeGitRef(params.headSha, "headSha"), softWrapUpAfterTurns = params.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = params.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(params.verifierSoftWrapUpAfterTurns)) : DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, triageSubmissions = /* @__PURE__ */ new Map(), submissions = /* @__PURE__ */ new Map(), verifications = /* @__PURE__ */ new Map(), triageConversations = /* @__PURE__ */ new Set(), triageInlineOnly = /* @__PURE__ */ new Set(), triageAllowQuick = /* @__PURE__ */ new Map(), submitOnlyConversations = /* @__PURE__ */ new Map(), finderConversations = /* @__PURE__ */ new Set(), finderSoftWrapUpByConv = /* @__PURE__ */ new Map(), candidateVerifierFallbacks = /* @__PURE__ */ new Map(), verifierSoftWrapUpByConv = /* @__PURE__ */ new Map(), verifierCandidateCounts = /* @__PURE__ */ new Map(), registerTriageConversation = (conversationId, options) => {
+    triageConversations.add(conversationId), triageAllowQuick.set(conversationId, !!options?.allowQuick), options?.inlineOnly && triageInlineOnly.add(conversationId);
   }, enableSubmitOnlyMode = (conversationId, requiredTool) => {
     submitOnlyConversations.set(conversationId, requiredTool);
   }, guardExplorationTool = (api) => {
@@ -56336,10 +56348,10 @@ function createReviewExtension(params) {
         output: [{ type: "text", text: TRIAGE_INLINE_ONLY_ERROR }],
         isError: !0
       };
-  }, registerFinderConversation = (conversationId) => {
-    finderConversations.add(conversationId);
-  }, registerCandidateVerifierConversation = (conversationId, fallbackFinding) => {
-    candidateVerifierFallbacks.set(conversationId, fallbackFinding);
+  }, registerFinderConversation = (conversationId, options) => {
+    finderConversations.add(conversationId), options?.softWrapUpAfterTurns !== void 0 && finderSoftWrapUpByConv.set(conversationId, Math.max(0, Math.floor(options.softWrapUpAfterTurns)));
+  }, registerCandidateVerifierConversation = (conversationId, fallbackFinding, options) => {
+    candidateVerifierFallbacks.set(conversationId, fallbackFinding), options?.softWrapUpAfterTurns !== void 0 && verifierSoftWrapUpByConv.set(conversationId, Math.max(0, Math.floor(options.softWrapUpAfterTurns)));
   }, registerVerifierConversation = (conversationId, expectedCandidateCount) => {
     verifierCandidateCounts.set(conversationId, expectedCandidateCount);
   }, readFileTool = {
@@ -56724,6 +56736,16 @@ function createReviewExtension(params) {
           output: [{ type: "text", text: finderConversations.has(api.conversationId) ? "You are a Stage 1 Finder. Call `submit_findings` (not `submit_triage`)." : "You are a Stage 2 Verifier / Tie-Breaker. Call `submit_verification` (not `submit_triage`)." }],
           isError: !0
         };
+      if (args.review_level === "quick" && !triageAllowQuick.get(api.conversationId))
+        return {
+          output: [
+            {
+              type: "text",
+              text: 'Triage validation failed \u2014 review_level="quick" is only permitted when explicitly requested via --level quick. Choose "standard" or "deep" (with at least one is_security=true specialist) and re-call submit_triage.'
+            }
+          ],
+          isError: !0
+        };
       let normalized = {
         review_level: args.review_level,
         is_high_risk: args.is_high_risk,
@@ -56874,13 +56896,13 @@ function createReviewExtension(params) {
     }
   }, finderSoftWrapUpHook = hook(ToolTask, {
     afterTool: async (call, result, api, context) => {
-      let isFinder = finderConversations.has(api.conversationId), isTriage = triageConversations.has(api.conversationId), isCandidateVerifier = candidateVerifierFallbacks.has(api.conversationId), isVerifier = isCandidateVerifier || verifierCandidateCounts.has(api.conversationId), role = isFinder ? "finder" : isTriage ? "triage" : isVerifier ? "verifier" : void 0, isSubmitOnly = submitOnlyConversations.has(api.conversationId), isTerminating = !!result.control?.terminate, needsFinderWrapUpCheck = softWrapUpAfterTurns > 0 && isFinder && !isSubmitOnly && call.name !== "submit_findings" && !isTerminating, needsVerifierWrapUpCheck = verifierSoftWrapUpAfterTurns > 0 && isCandidateVerifier && !isSubmitOnly && call.name !== "submit_verification" && !isTerminating, needsWrapUpCheck = needsFinderWrapUpCheck || needsVerifierWrapUpCheck, needsProgressCallback = !!(params.onTurnProgress && role);
+      let isFinder = finderConversations.has(api.conversationId), isTriage = triageConversations.has(api.conversationId), isCandidateVerifier = candidateVerifierFallbacks.has(api.conversationId), isVerifier = isCandidateVerifier || verifierCandidateCounts.has(api.conversationId), role = isFinder ? "finder" : isTriage ? "triage" : isVerifier ? "verifier" : void 0, effectiveFinderWrapUp = finderSoftWrapUpByConv.get(api.conversationId) ?? softWrapUpAfterTurns, effectiveVerifierWrapUp = verifierSoftWrapUpByConv.get(api.conversationId) ?? verifierSoftWrapUpAfterTurns, isSubmitOnly = submitOnlyConversations.has(api.conversationId), isTerminating = !!result.control?.terminate, needsFinderWrapUpCheck = effectiveFinderWrapUp > 0 && isFinder && !isSubmitOnly && call.name !== "submit_findings" && !isTerminating, needsVerifierWrapUpCheck = effectiveVerifierWrapUp > 0 && isCandidateVerifier && !isSubmitOnly && call.name !== "submit_verification" && !isTerminating, needsWrapUpCheck = needsFinderWrapUpCheck || needsVerifierWrapUpCheck, needsProgressCallback = !!(params.onTurnProgress && role);
       if (!needsWrapUpCheck && !needsProgressCallback)
         return;
       let live = await api.snapshot(LiveDoc, api.conversationId, context), completedTurns = live?.run?.turns ?? 0, lastSlot = live?.tools?.[live.tools.length - 1];
       if (lastSlot && lastSlot.callId !== call.id)
         return;
-      let finderSoftWrapUpTriggered = needsFinderWrapUpCheck && completedTurns >= softWrapUpAfterTurns, verifierSoftWrapUpTriggered = needsVerifierWrapUpCheck && completedTurns >= verifierSoftWrapUpAfterTurns, softWrapUpTriggered = finderSoftWrapUpTriggered || verifierSoftWrapUpTriggered;
+      let finderSoftWrapUpTriggered = needsFinderWrapUpCheck && completedTurns >= effectiveFinderWrapUp, verifierSoftWrapUpTriggered = needsVerifierWrapUpCheck && completedTurns >= effectiveVerifierWrapUp, softWrapUpTriggered = finderSoftWrapUpTriggered || verifierSoftWrapUpTriggered;
       if (needsProgressCallback && role)
         try {
           params.onTurnProgress?.({
@@ -57079,7 +57101,7 @@ ${out}` }] };
 // ../core/dist/workflows/review/pipeline.js
 import fs13 from "node:fs";
 var DEFAULT_MAX_TURNS_TRIAGE = 4, DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2, DEFAULT_MAX_TOTAL_FINDERS = 5;
-var STAGE1_WRAP_UP_BUDGET_FRACTION = 0.65, STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.8, STAGE2_WRAP_UP_BUDGET_FRACTION = 0.85;
+var STAGE1_WRAP_UP_BUDGET_FRACTION = 0.65, STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.8, STAGE2_WRAP_UP_BUDGET_FRACTION = 0.65;
 var OPERATOR_INSTRUCTIONS_STAGE_REMINDER = "**Operator Instructions Active:** Follow the trusted `<operator_instructions>` block in the system prompt alongside this brief (while still upholding read-only and concrete code-verification rules).", FINDER_BATCHING_AND_CONVERGENCE = [
   "### Execution Discipline (Parallel Batching & Convergence)",
   "- **Batch independent tool calls in parallel:** Our runtime executes parallel tool calls concurrently. Whenever you need multiple independent lookups (`read_file`, `grep_code`, `find_symbol`, `git_diff`, `git_blame`, `git_show`), emit them **together in a single turn** instead of issuing 1 tool call per turn.",
@@ -57293,7 +57315,7 @@ function buildDynamicFinderPrompt(spec, rolloutIndex, totalRollouts, options) {
 `);
 }
 function expandTriageSpecialistsToFinders(triage, options = {}) {
-  let allowMultiRollout = options.allowMultiRollout ?? !0, maxTotalFinders = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS), normalizedRequested = options.requestedLevel ? normalizeReviewLevelSetting(options.requestedLevel) : void 0, effectiveLevel = normalizedRequested && normalizedRequested !== "auto" ? normalizedRequested : triage.review_level, specialistCap = Math.min(5, maxTotalFinders), specialists = triage.specialists.slice(0, specialistCap);
+  let allowMultiRollout = options.allowMultiRollout ?? !0, maxTotalFinders = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS), normalizedRequested = options.requestedLevel ? normalizeReviewLevelSetting(options.requestedLevel) : void 0, rawEffectiveLevel = normalizedRequested && normalizedRequested !== "auto" ? normalizedRequested : triage.review_level, effectiveLevel = (!normalizedRequested || normalizedRequested === "auto") && rawEffectiveLevel === "quick" ? "standard" : rawEffectiveLevel, specialistCap = Math.min(5, maxTotalFinders), specialists = triage.specialists.slice(0, specialistCap);
   if (triage.specialists.length > specialistCap && specialistCap >= 2 && normalizedRequested !== "quick" && !specialists.some((s) => s.is_security)) {
     let primarySecurity = triage.specialists.find((s) => s.is_security);
     primarySecurity && (specialists = [...specialists.slice(0, specialistCap - 1), primarySecurity]);
@@ -57808,7 +57830,7 @@ var ReviewAbortedError = class extends Error {
 async function runAesotericReview(request2) {
   if (request2.abortSignal?.aborted)
     throw new ReviewAbortedError(request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason.message : "Review aborted before start");
-  let overallStart = Date.now(), baseEffort = request2.effort ?? DEFAULT_EFFORT, finderEffort = request2.finderEffort ?? baseEffort, verifierEffort = request2.verifierEffort ?? baseEffort, triageEffort = baseEffort, explicitFinderMaxTurns = request2.maxTurnsFinder !== void 0 ? Math.max(1, Math.floor(request2.maxTurnsFinder)) : void 0, maxTurnsVerifier = request2.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER, softWrapUpAfterTurns = request2.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.softWrapUpAfterTurns)) : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, verifierSoftWrapUpAfterTurns = request2.verifierSoftWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.verifierSoftWrapUpAfterTurns)) : void 0, maxTokensPerTurn = request2.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS, requestedSubmitOnlyMaxTokens = request2.submitOnlyMaxTokens !== void 0 && Number.isFinite(request2.submitOnlyMaxTokens) && request2.submitOnlyMaxTokens > 0 ? Math.max(1, Math.floor(request2.submitOnlyMaxTokens)) : DEFAULT_SUBMIT_ONLY_MAX_TOKENS, submitOnlyMaxTokens = Math.min(maxTokensPerTurn, requestedSubmitOnlyMaxTokens), temperature = request2.temperature ?? DEFAULT_TEMPERATURE, topP = request2.topP ?? DEFAULT_TOP_P, streamTimeoutMs = request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, perTurnTimeoutMs = request2.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, reviewTimeoutMs = request2.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS, reviewTimeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1e3)), formatGracefulTimeoutError = () => `Aborted by graceful review timeout (${reviewTimeoutSec}s)`, formatStage1CutoffError = (sec) => `Aborted by Stage 1 budget cutoff (${sec}s) to preserve Stage 2 verification`, prewarmFallbackMs = request2.staggerMs !== void 0 ? Math.max(0, request2.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS, inlineDiffMaxChars = request2.inlineDiffMaxChars !== void 0 ? Math.max(0, request2.inlineDiffMaxChars) : DEFAULT_INLINE_DIFF_MAX_CHARS, enableTriage = request2.enableTriage ?? !0, enableMultiRollout = request2.enableMultiRollout ?? !0, enableTieBreaker = request2.enableTieBreaker ?? !0, strictZdr = request2.strictZdr ?? !1, staticCheck = request2.staticCheck ?? !1, minConfidence = Math.max(0, Math.min(100, request2.minConfidence ?? DEFAULT_MIN_CONFIDENCE)), finderConcurrency = Math.max(1, request2.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY), verifierConcurrency = Math.max(1, request2.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY), requestedLevel = request2.level ?? "auto", normalizedExtraInstructions = request2.extraInstructions?.trim() || void 0, hasOperatorInstructions = !!normalizedExtraInstructions, emitProgress = (stage, msg, extra) => {
+  let overallStart = Date.now(), baseEffort = request2.effort ?? DEFAULT_EFFORT, finderEffort = request2.finderEffort ?? baseEffort, verifierEffort = request2.verifierEffort ?? baseEffort, triageEffort = baseEffort, explicitFinderMaxTurns = request2.maxTurnsFinder !== void 0 ? Math.max(1, Math.floor(request2.maxTurnsFinder)) : void 0, maxTurnsVerifier = request2.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER, explicitSoftWrapUpAfterTurns = request2.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.softWrapUpAfterTurns)) : void 0, effectiveVerifierSoftWrapUpAfterTurns = resolveVerifierSoftWrapUpAfterTurns(maxTurnsVerifier, request2.verifierSoftWrapUpAfterTurns), maxTokensPerTurn = request2.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS, requestedSubmitOnlyMaxTokens = request2.submitOnlyMaxTokens !== void 0 && Number.isFinite(request2.submitOnlyMaxTokens) && request2.submitOnlyMaxTokens > 0 ? Math.max(1, Math.floor(request2.submitOnlyMaxTokens)) : DEFAULT_SUBMIT_ONLY_MAX_TOKENS, submitOnlyMaxTokens = Math.min(maxTokensPerTurn, requestedSubmitOnlyMaxTokens), temperature = request2.temperature ?? DEFAULT_TEMPERATURE, topP = request2.topP ?? DEFAULT_TOP_P, streamTimeoutMs = request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, perTurnTimeoutMs = request2.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, reviewTimeoutMs = request2.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS, reviewTimeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1e3)), formatGracefulTimeoutError = () => `Aborted by graceful review timeout (${reviewTimeoutSec}s)`, formatStage1CutoffError = (sec) => `Aborted by Stage 1 budget cutoff (${sec}s) to preserve Stage 2 verification`, prewarmFallbackMs = request2.staggerMs !== void 0 ? Math.max(0, request2.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS, inlineDiffMaxChars = request2.inlineDiffMaxChars !== void 0 ? Math.max(0, request2.inlineDiffMaxChars) : DEFAULT_INLINE_DIFF_MAX_CHARS, enableTriage = request2.enableTriage ?? !0, enableMultiRollout = request2.enableMultiRollout ?? !0, enableTieBreaker = request2.enableTieBreaker ?? !0, strictZdr = request2.strictZdr ?? !1, staticCheck = request2.staticCheck ?? !1, minConfidence = Math.max(0, Math.min(100, request2.minConfidence ?? DEFAULT_MIN_CONFIDENCE)), finderConcurrency = Math.max(1, request2.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY), verifierConcurrency = Math.max(1, request2.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY), requestedLevel = request2.level ?? "auto", normalizedExtraInstructions = request2.extraInstructions?.trim() || void 0, hasOperatorInstructions = !!normalizedExtraInstructions, emitProgress = (stage, msg, extra) => {
     let elapsedMs = Date.now() - overallStart, formatted = `[aesoteric-review +${(elapsedMs / 1e3).toFixed(1)}s] ${msg}`;
     if (request2.verbose && console.error(formatted), request2.onLog)
       try {
@@ -57892,8 +57914,8 @@ async function runAesotericReview(request2) {
     headSha: snapshot.headSha,
     sharedSystemPrompt,
     githubContext: request2.githubContext,
-    softWrapUpAfterTurns,
-    ...verifierSoftWrapUpAfterTurns !== void 0 ? { verifierSoftWrapUpAfterTurns } : {},
+    softWrapUpAfterTurns: explicitSoftWrapUpAfterTurns ?? DEFAULT_SOFT_WRAP_UP_AFTER_TURNS,
+    verifierSoftWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
     onTurnProgress: ({ conversationId, turn, toolName: toolName2, softWrapUpTriggered, submitOnly }) => {
       let meta = conversationMeta.get(conversationId), label = meta?.label ?? "Agent", stage = meta?.stage ?? "finder";
       emitProgress(stage, `${label} turn ${turn} (${toolName2})${submitOnly ? " \u2014 submit-only mode active" : softWrapUpTriggered ? " \u2014 soft wrap-up note injected" : ""}`, { agent: label, turn, toolName: toolName2 });
@@ -57980,7 +58002,10 @@ async function runAesotericReview(request2) {
           getResult: (convId) => triageSubmissions.get(convId),
           parseFallback: tryParseFallbackTriageJson,
           onConversationReady: (convId, sessionId) => {
-            sessionId && conversationSessionIds.set(convId, sessionId), partialState.triageConversationId = convId, conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" }), registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
+            sessionId && conversationSessionIds.set(convId, sessionId), partialState.triageConversationId = convId, conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" }), registerTriageConversation(convId, {
+              inlineOnly: task.input.inlineOnly,
+              allowQuick: task.input.allowQuick
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
@@ -58057,7 +58082,9 @@ async function runAesotericReview(request2) {
                 markAbortedByCutoff: (sec) => {
                   finderAbortedByCutoffSec = sec;
                 }
-              }), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId), stage1CutoffTriggered && !stage1Completed && !isStopped()) {
+              }), conversationMeta.set(convId, { stage: "finder", label: agentLabel }), registerFinderConversation(convId, {
+                softWrapUpAfterTurns: task.input.softWrapUpAfterTurns
+              }), stage1CutoffTriggered && !stage1Completed && !isStopped()) {
                 let sec = stage1CutoffSec ?? 1;
                 finderAbortedByCutoffSec = sec, finderAbortController.abort(new Error(formatStage1CutoffError(sec)));
               } else stage1WrapUpTriggered && !stage1Completed && !isStopped() && enterSubmitOnlyMode(convId, "submit_findings");
@@ -58114,7 +58141,9 @@ async function runAesotericReview(request2) {
             getResult: (convId) => verifications.get(convId),
             parseFallback: tryParseFallbackVerificationJson,
             onConversationReady: (convId, sessionId) => {
-              verifierConvId = convId, sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedVerifierConversations.set(cluster.clusterId, convId), activeVerifierConversations.add(convId), conversationMeta.set(convId, { stage: "verifier", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary), stage2WrapUpTriggered && !stage2Completed && !isStopped() && enterSubmitOnlyMode(convId, "submit_verification");
+              verifierConvId = convId, sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedVerifierConversations.set(cluster.clusterId, convId), activeVerifierConversations.add(convId), conversationMeta.set(convId, { stage: "verifier", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary, {
+                softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns
+              }), stage2WrapUpTriggered && !stage2Completed && !isStopped() && enterSubmitOnlyMode(convId, "submit_verification");
             },
             onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
             shouldAbortNudge: isStopped,
@@ -58158,7 +58187,9 @@ async function runAesotericReview(request2) {
           getResult: (convId) => verifications.get(convId),
           parseFallback: tryParseFallbackVerificationJson,
           onConversationReady: (convId, sessionId) => {
-            sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedTieBreakerConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary);
+            sessionId && conversationSessionIds.set(convId, sessionId), partialState.startedTieBreakerConversations.set(cluster.clusterId, convId), conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel }), registerCandidateVerifierConversation(convId, cluster.primary, {
+              softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
@@ -58192,6 +58223,7 @@ async function runAesotericReview(request2) {
               thinkingLevel: task.input.triageThinkingLevel,
               maxTurns: task.input.triageMaxTurns,
               inlineOnly: task.input.triageInlineOnly,
+              allowQuick: task.input.requestedLevel === "quick",
               requestId: `${task.input.reviewRunId}:triage`
             }, { ownership: { kind: "task", taskId: task.id } });
             return {
@@ -58209,7 +58241,7 @@ async function runAesotericReview(request2) {
           reviewLevel: task.input.fallbackLevel,
           reviewLevelReason: task.input.fallbackLevelReason,
           specialistsCount: finderLaunchSpecs.length
-        }, findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
+        }, findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(triageCtx.reviewLevel, finderMaxTurns, explicitSoftWrapUpAfterTurns);
         partialState.triageStatus = triageCtx.triageStatus, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1BudgetTimers(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length), usePrewarmBarrier = !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
         await runtime.commit(async (tx) => {
@@ -58220,6 +58252,7 @@ async function runAesotericReview(request2) {
               brief: spec.brief,
               thinkingLevel: task.input.finderThinkingLevel,
               maxTurns: finderMaxTurns,
+              softWrapUpAfterTurns: finderSoftWrapUp,
               waitForPrewarm: usePrewarmBarrier && idx > 0,
               prewarmFallbackMs: task.input.prewarmFallbackMs,
               isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -58284,7 +58317,7 @@ async function runAesotericReview(request2) {
             reviewLevelReason: `${task.input.fallbackLevelReason} (triage fallback)`,
             specialistsCount: task.input.fallbackFinderSpecs.length
           }, finderLaunchSpecs = task.input.fallbackFinderSpecs, usePrewarmBarrier = !prewarmDone && !task.input.strictZdr && task.input.prewarmFallbackMs > 0;
-        let findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns);
+        let findersStartedAt = Date.now(), finderMaxTurns = resolveFinderMaxTurns(triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(triageCtx.reviewLevel, finderMaxTurns, explicitSoftWrapUpAfterTurns);
         partialState.triageResult = triageCtx.triageResult, partialState.triageStatus = triageCtx.triageStatus, partialState.triageDurationMs = triageCtx.triageDurationMs, partialState.triageRationale = triageCtx.triageRationale, partialState.reviewLevel = triageCtx.reviewLevel, partialState.reviewLevelReason = triageCtx.reviewLevelReason, partialState.specialistsCount = triageCtx.specialistsCount, partialState.plannedFinderLenses = finderLaunchSpecs.map((s) => s.lens), partialState.findersStartedAt = findersStartedAt, armStage1BudgetTimers(), emitProgress("finder", `Stage 1 launching ${finderLaunchSpecs.length} Finder(s) [${finderLaunchSpecs.map((s) => s.lens).join(", ")}] (level=${triageCtx.reviewLevel}, maxTurns=${finderMaxTurns})`);
         let batchSize = Math.min(task.input.finderConcurrency, finderLaunchSpecs.length);
         await runtime.commit(async (tx) => {
@@ -58295,6 +58328,7 @@ async function runAesotericReview(request2) {
               brief: spec.brief,
               thinkingLevel: task.input.finderThinkingLevel,
               maxTurns: finderMaxTurns,
+              softWrapUpAfterTurns: finderSoftWrapUp,
               waitForPrewarm: usePrewarmBarrier && idx > 0,
               prewarmFallbackMs: task.input.prewarmFallbackMs,
               isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -58337,7 +58371,7 @@ async function runAesotericReview(request2) {
           return;
         }
         if (cp2.nextIndex < cp2.finderLaunchSpecs.length && !stage1WrapUpTriggered && !stage1CutoffTriggered) {
-          let finderMaxTurns = resolveFinderMaxTurns(cp2.triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), batchEnd = Math.min(cp2.nextIndex + task.input.finderConcurrency, cp2.finderLaunchSpecs.length);
+          let finderMaxTurns = resolveFinderMaxTurns(cp2.triageCtx.reviewLevel, task.input.explicitFinderMaxTurns), finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(cp2.triageCtx.reviewLevel, finderMaxTurns, explicitSoftWrapUpAfterTurns), batchEnd = Math.min(cp2.nextIndex + task.input.finderConcurrency, cp2.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             let activeTaskIds = [], activeFinderIndices = [];
             for (let i = cp2.nextIndex; i < batchEnd; i++) {
@@ -58346,6 +58380,7 @@ async function runAesotericReview(request2) {
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
                 maxTurns: finderMaxTurns,
+                softWrapUpAfterTurns: finderSoftWrapUp,
                 waitForPrewarm: !1,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: !1,
@@ -59229,17 +59264,18 @@ ${request2.prompt}` : request2.prompt, readonlyTools = (createReviewExtension({
     extensions: [agentExtension],
     streamTimeoutMs: request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS
   }, async ({ harness, root, context }) => {
-    await harness.commit(async (tx) => {
+    if (await harness.commit(async (tx) => {
       await configure(tx, root.id, {
         thinkingLevel: mapEffortToThinkingLevel(effort),
         maxTurns
       });
-    }, context);
+    }, context), request2.abortSignal?.aborted)
+      throw request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason : new Error("Agent workflow aborted before submit");
     let onAbort = () => {
       root.abort(context).catch(() => {
       });
     };
-    request2.abortSignal && (request2.abortSignal.aborted ? onAbort() : request2.abortSignal.addEventListener("abort", onAbort, { once: !0 }));
+    request2.abortSignal && request2.abortSignal.addEventListener("abort", onAbort, { once: !0 });
     let settled2;
     try {
       settled2 = await (await root.submit({ type: "input", content: finalUserPrompt, requestId: "agent:run" }, context)).wait(context);
@@ -59610,9 +59646,9 @@ ${eventPayload.issue?.body ?? ""}` : void 0), isInteractiveEvent = eventName ===
     ...issueNumber !== void 0 ? { issueNumber } : {},
     isPullRequest: !0,
     isForkPr
-  } : inputs.prompt.trim().length > 0 ? {
+  } : inputs.prompt.trim().length > 0 || inputs.jsonSchema ? {
     mode: "agent",
-    reason: `Headless agent prompt on ${eventName}`,
+    reason: inputs.jsonSchema ? `Headless structured json_schema agent on ${eventName}` : `Headless agent prompt on ${eventName}`,
     ...issueNumber !== void 0 ? { issueNumber } : {},
     isPullRequest,
     isForkPr
@@ -60248,6 +60284,8 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
     }), timeoutMinutes2 = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES, reviewTimeoutMs = options.reviewTimeoutMs !== void 0 ? Math.max(1, Math.floor(options.reviewTimeoutMs)) : computeSoftReviewTimeoutMs(timeoutMinutes2), extraInstructions = inputs.prompt.trim() || void 0;
     logProgress(
       `Starting review mode (event=${ctx.eventName}${detected.issueNumber !== void 0 ? `, pr=#${detected.issueNumber}` : ""}, model=${inputs.model}, effort=${inputs.effort}, level=${inputs.level}, maxTurns=${inputs.maxTurns ?? "auto"}, timeout=${timeoutMinutes2}m [soft-deadline=${(reviewTimeoutMs / 1e3).toFixed(0)}s], extraInstructions=${!!extraInstructions})`
+    ), inputs.writeMode && logProgress(
+      "WARNING: write_mode=true is ignored in read-only review mode (set mode: agent explicitly for write-authorized PR automation)."
     );
     let reviewOut = await runReviewWorkflow({
       source,
@@ -60368,21 +60406,26 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
     `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, timeout=${timeoutMinutes}m [soft-deadline=${(agentTimeoutMs / 1e3).toFixed(0)}s], writeMode=${!!gate.writeAuthorization})`
   );
   try {
-    let agentOut = await runAgentWorkflow({
-      repoPath: ctx.repoPath,
-      prompt: taskPrompt,
-      untrustedContext,
-      writeAuthorization: gate.writeAuthorization,
-      allowBash: !!(gate.writeAuthorization && inputs.allowBash),
-      jsonSchema: inputs.jsonSchema,
-      maxTurns: effectiveAgentMaxTurns,
-      apiKey: inputs.apiKey,
-      baseUrl: inputs.baseUrl,
-      modelId: inputs.model,
-      effort: inputs.effort,
-      strictZdr: inputs.strictZdr,
-      abortSignal: combinedAgentSignal
-    });
+    let agentOut;
+    try {
+      agentOut = await runAgentWorkflow({
+        repoPath: ctx.repoPath,
+        prompt: taskPrompt,
+        untrustedContext,
+        writeAuthorization: gate.writeAuthorization,
+        allowBash: !!(gate.writeAuthorization && inputs.allowBash),
+        jsonSchema: inputs.jsonSchema,
+        maxTurns: effectiveAgentMaxTurns,
+        apiKey: inputs.apiKey,
+        baseUrl: inputs.baseUrl,
+        modelId: inputs.model,
+        effort: inputs.effort,
+        strictZdr: inputs.strictZdr,
+        abortSignal: combinedAgentSignal
+      });
+    } finally {
+      clearTimeout(agentTimeoutTimer);
+    }
     logProgress(
       `${detected.mode} mode completed (turns=${agentOut.turnsCount ?? 0}, toolCalls=${agentOut.toolCallsCount ?? 0})`
     );
@@ -60446,8 +60489,6 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
 \u274C Run failed: ${safeErr}`
     }).catch(() => {
     }), new Error(safeErr);
-  } finally {
-    clearTimeout(agentTimeoutTimer);
   }
 }
 

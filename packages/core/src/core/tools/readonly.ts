@@ -284,7 +284,8 @@ export const TriageSpecialistSchema = obj({
 
 export const SubmitTriageParams = obj({
   review_level: oneOf(["quick", "standard", "deep"] as const, {
-    description: "Resolved review depth: 'quick' (tiny low-risk), 'standard' (normal PR), or 'deep' (large or high-risk PR)",
+    description:
+      "Resolved review depth: 'standard' (normal PR), 'deep' (large or high-risk PR), or 'quick' (ONLY permitted when explicitly requested via --level quick)",
   }),
   is_high_risk: bool({
     description:
@@ -574,9 +575,19 @@ export interface ReviewExtensionBundle {
   triageSubmissions: Map<ConversationId, TriageSubmission>;
   submissions: Map<ConversationId, SubmissionPayload>;
   verifications: Map<ConversationId, VerificationSubmission>;
-  registerTriageConversation: (conversationId: ConversationId, options?: { inlineOnly?: boolean }) => void;
-  registerFinderConversation: (conversationId: ConversationId) => void;
-  registerCandidateVerifierConversation: (conversationId: ConversationId, fallbackFinding?: Finding) => void;
+  registerTriageConversation: (
+    conversationId: ConversationId,
+    options?: { inlineOnly?: boolean; allowQuick?: boolean },
+  ) => void;
+  registerFinderConversation: (
+    conversationId: ConversationId,
+    options?: { softWrapUpAfterTurns?: number },
+  ) => void;
+  registerCandidateVerifierConversation: (
+    conversationId: ConversationId,
+    fallbackFinding?: Finding,
+    options?: { softWrapUpAfterTurns?: number },
+  ) => void;
   registerVerifierConversation: (conversationId: ConversationId, expectedCandidateCount: number) => void;
   enableSubmitOnlyMode: (conversationId: ConversationId, requiredTool: ReviewTerminalToolName) => void;
 }
@@ -627,16 +638,20 @@ export function createReviewExtension(params: {
   const verifications = new Map<ConversationId, VerificationSubmission>();
   const triageConversations = new Set<ConversationId>();
   const triageInlineOnly = new Set<ConversationId>();
+  const triageAllowQuick = new Map<ConversationId, boolean>();
   const submitOnlyConversations = new Map<ConversationId, ReviewTerminalToolName>();
   const finderConversations = new Set<ConversationId>();
+  const finderSoftWrapUpByConv = new Map<ConversationId, number>();
   const candidateVerifierFallbacks = new Map<ConversationId, Finding | undefined>();
+  const verifierSoftWrapUpByConv = new Map<ConversationId, number>();
   const verifierCandidateCounts = new Map<ConversationId, number>();
 
   const registerTriageConversation = (
     conversationId: ConversationId,
-    options?: { inlineOnly?: boolean },
+    options?: { inlineOnly?: boolean; allowQuick?: boolean },
   ) => {
     triageConversations.add(conversationId);
+    triageAllowQuick.set(conversationId, Boolean(options?.allowQuick));
     if (options?.inlineOnly) {
       triageInlineOnly.add(conversationId);
     }
@@ -667,15 +682,25 @@ export function createReviewExtension(params: {
     return undefined;
   };
 
-  const registerFinderConversation = (conversationId: ConversationId) => {
+  const registerFinderConversation = (
+    conversationId: ConversationId,
+    options?: { softWrapUpAfterTurns?: number },
+  ) => {
     finderConversations.add(conversationId);
+    if (options?.softWrapUpAfterTurns !== undefined) {
+      finderSoftWrapUpByConv.set(conversationId, Math.max(0, Math.floor(options.softWrapUpAfterTurns)));
+    }
   };
 
   const registerCandidateVerifierConversation = (
     conversationId: ConversationId,
     fallbackFinding?: Finding,
+    options?: { softWrapUpAfterTurns?: number },
   ) => {
     candidateVerifierFallbacks.set(conversationId, fallbackFinding);
+    if (options?.softWrapUpAfterTurns !== undefined) {
+      verifierSoftWrapUpByConv.set(conversationId, Math.max(0, Math.floor(options.softWrapUpAfterTurns)));
+    }
   };
 
   const registerVerifierConversation = (conversationId: ConversationId, expectedCandidateCount: number) => {
@@ -1202,6 +1227,18 @@ export function createReviewExtension(params: {
         };
       }
 
+      if (args.review_level === "quick" && !triageAllowQuick.get(api.conversationId)) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "Triage validation failed — review_level=\"quick\" is only permitted when explicitly requested via --level quick. Choose \"standard\" or \"deep\" (with at least one is_security=true specialist) and re-call submit_triage.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
       const normalized: TriageSubmission = {
         review_level: args.review_level,
         is_high_risk: args.is_high_risk,
@@ -1403,16 +1440,20 @@ export function createReviewExtension(params: {
             ? "verifier"
             : undefined;
 
+      const effectiveFinderWrapUp =
+        finderSoftWrapUpByConv.get(api.conversationId) ?? softWrapUpAfterTurns;
+      const effectiveVerifierWrapUp =
+        verifierSoftWrapUpByConv.get(api.conversationId) ?? verifierSoftWrapUpAfterTurns;
       const isSubmitOnly = submitOnlyConversations.has(api.conversationId);
       const isTerminating = Boolean(result.control?.terminate);
       const needsFinderWrapUpCheck =
-        softWrapUpAfterTurns > 0 &&
+        effectiveFinderWrapUp > 0 &&
         isFinder &&
         !isSubmitOnly &&
         call.name !== "submit_findings" &&
         !isTerminating;
       const needsVerifierWrapUpCheck =
-        verifierSoftWrapUpAfterTurns > 0 &&
+        effectiveVerifierWrapUp > 0 &&
         isCandidateVerifier &&
         !isSubmitOnly &&
         call.name !== "submit_verification" &&
@@ -1431,9 +1472,9 @@ export function createReviewExtension(params: {
       if (lastSlot && lastSlot.callId !== call.id) return undefined;
 
       const finderSoftWrapUpTriggered =
-        needsFinderWrapUpCheck && completedTurns >= softWrapUpAfterTurns;
+        needsFinderWrapUpCheck && completedTurns >= effectiveFinderWrapUp;
       const verifierSoftWrapUpTriggered =
-        needsVerifierWrapUpCheck && completedTurns >= verifierSoftWrapUpAfterTurns;
+        needsVerifierWrapUpCheck && completedTurns >= effectiveVerifierWrapUp;
       const softWrapUpTriggered = finderSoftWrapUpTriggered || verifierSoftWrapUpTriggered;
 
       if (needsProgressCallback && role) {

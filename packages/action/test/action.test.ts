@@ -247,6 +247,14 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
       detectActionMode(baseCtx, baseInputs({ mode: "agent", prompt: "Summarize diff" })).mode,
       "agent",
     );
+    assert.equal(
+      detectActionMode(
+        { ...baseCtx, eventName: "workflow_dispatch", eventPayload: {} },
+        baseInputs({ jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } } }),
+      ).mode,
+      "agent",
+      "workflow_dispatch with jsonSchema (even without prompt) must auto-detect agent mode",
+    );
 
     const mentionCtx: ActionRuntimeContext = {
       ...baseCtx,
@@ -432,7 +440,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
               id: "call_triage",
               name: "submit_triage",
               args: {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Small arithmetic change.",
                 specialists: [
@@ -441,7 +449,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
                     label: "Correctness",
                     focus_files: ["src/calc.ts"],
                     focus_prompt: "Check src/calc.ts arithmetic.",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -1107,7 +1115,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
               id: "call_triage_101",
               name: "submit_triage",
               args: {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Single math file change",
                 specialists: [
@@ -1116,7 +1124,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
                     label: "Math Correctness",
                     focus_files: ["src/calc.ts"],
                     focus_prompt: "Check add()",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -1320,24 +1328,31 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
       assert.match(postedBodies[0], /Partial Review \(graceful timeout/);
       assert.ok(timeoutLogs.some((l) => l.includes("graceful soft-timeout")));
 
-      // Part 3: mode:auto + prompt (no jsonSchema) on pull_request stays in review mode and wires extraInstructions!
+      // Part 3: mode:auto + prompt (no jsonSchema) on pull_request stays in review mode, wires extraInstructions,
+      // and logs a clear warning if write_mode=true is set on read-only review!
       capturedLlm.length = 0;
       hangSecondVerifier = false;
+      const autoPromptLogs: string[] = [];
       const resAutoPrompt = await runAesotericAction({
         ctx: prCtx,
         inputs: baseInputs({
           mode: "auto",
           prompt: "Auto-mode extra instructions on PR",
+          writeMode: true,
           baseUrl: `http://127.0.0.1:${port}/v1`,
           level: "ultra",
           postComment: false,
         }),
         githubFetch,
-        onLog: () => {},
+        onLog: (line) => autoPromptLogs.push(line),
       });
       assert.equal(resAutoPrompt.mode, "review");
       assert.equal(resAutoPrompt.findings.length, 1);
       assert.match(String(capturedLlm[0]?.messages[0]?.content ?? ""), /Auto-mode extra instructions on PR/);
+      assert.ok(
+        autoPromptLogs.some((l) => l.includes("WARNING: write_mode=true is ignored in read-only review mode")),
+        `Expected write_mode warning in review logs, got:\n${autoPromptLogs.join("\n")}`,
+      );
 
       // Part 4: agent mode also honors timeout_minutes soft-timeout abort cleanly
       let agentTimeoutServer: http.Server | undefined;

@@ -89,7 +89,7 @@ function startMockReviewServer(): Promise<{ baseUrl: string; close: () => void }
       if (lastUser.includes("Your Role: Stage 0")) {
         toolName = "submit_triage";
         toolArgs = {
-          review_level: "quick",
+          review_level: "standard",
           is_high_risk: false,
           rationale: "Single-file bug fix review",
           specialists: [
@@ -98,7 +98,7 @@ function startMockReviewServer(): Promise<{ baseUrl: string; close: () => void }
               label: "Correctness",
               focus_files: ["src/calc.ts"],
               focus_prompt: "Check arithmetic logic",
-              is_security: false,
+              is_security: true,
               rollouts: 1,
             },
           ],

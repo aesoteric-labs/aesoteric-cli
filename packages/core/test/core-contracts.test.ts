@@ -741,7 +741,7 @@ describe("Core Contracts — Core Write-Actor Gate & Symlink-Confined Write Tool
         if (lastUser.includes("Your Role: Stage 0")) {
           toolName = "submit_triage";
           toolArgs = {
-            review_level: "quick",
+            review_level: "standard",
             is_high_risk: false,
             rationale: "Uncommitted test",
             specialists: [
@@ -750,7 +750,7 @@ describe("Core Contracts — Core Write-Actor Gate & Symlink-Confined Write Tool
                 label: "Correctness",
                 focus_files: ["src/app.ts"],
                 focus_prompt: "Inspect uncommitted diff",
-                is_security: false,
+                is_security: true,
                 rollouts: 1,
               },
             ],

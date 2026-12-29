@@ -164,10 +164,12 @@ export function detectActionMode(
   }
 
   // Scheduled / dispatch / push automation
-  if (inputs.prompt.trim().length > 0) {
+  if (inputs.prompt.trim().length > 0 || inputs.jsonSchema) {
     return {
       mode: "agent",
-      reason: `Headless agent prompt on ${eventName}`,
+      reason: inputs.jsonSchema
+        ? `Headless structured json_schema agent on ${eventName}`
+        : `Headless agent prompt on ${eventName}`,
       ...(issueNumber !== undefined ? { issueNumber } : {}),
       isPullRequest,
       isForkPr,
