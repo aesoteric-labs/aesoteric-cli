@@ -29,6 +29,8 @@ import {
   buildTrustedSystemPrompt,
   canonicalFindingToPipeline,
   createLocalWriteAuthorization,
+  fetchAccountInfo,
+  formatAccountInfo,
   formatAgentNdjsonEvent,
   formatSarifJson,
   formatStrippedPathsNotice,
@@ -57,6 +59,8 @@ import { EXIT_ERROR, EXIT_FAIL_ON, EXIT_OK, EXIT_SIGINT } from "../exit-codes.js
 
 export type CliSubcommand =
   | "login"
+  | "account"
+  | "whoami"
   | "review"
   | "ultrareview"
   | "agent"
@@ -70,6 +74,8 @@ export type CliSubcommand =
 
 export const CLI_SUBCOMMANDS: readonly CliSubcommand[] = [
   "login",
+  "account",
+  "whoami",
   "review",
   "ultrareview",
   "agent",
@@ -170,6 +176,9 @@ export function formatUnifiedHelp(): string {
     "",
     "Commands:",
     "  login                              Configure API key, base URL, and defaults (~/.config/aesoteric/config.json)",
+    "  account [--json] [--api-key <key>] [--base-url <url>]",
+    "                                     Inspect active account, bound staking wallet, daily allowance, and billing status",
+    "  whoami                             Alias for account",
     "  review [options]                   Multi-agent code & security review (--uncommitted | --base | --commit | --pr | --base..--head)",
     "  ultrareview [options]              Deep multi-rollout review with secret-scanned bundle & optional sandbox PoC",
     "  agent --prompt <text> [options]    General read-only or write-authorized agent loop (--json-schema, --write)",
@@ -301,6 +310,76 @@ async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
     values.config,
   );
   out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+  return EXIT_OK;
+}
+
+async function runAccountCommand(
+  args: string[],
+  io: CliIo,
+  abortSignal?: AbortSignal,
+): Promise<number> {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const { values } = parseArgs({
+    args,
+    options: {
+      json: { type: "boolean", default: false },
+      "api-key": { type: "string" },
+      "base-url": { type: "string" },
+      config: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(
+      [
+        "Usage: aesoteric account [--json] [--api-key <key>] [--base-url <url>]",
+        "       aesoteric whoami  (alias for account)",
+        "",
+        "Options:",
+        "  --json                Print clean JSON response with source ('account' | 'key') and data payload",
+        "  --api-key <key>       API key override (default: AESOTERIC_API_KEY or ~/.config/aesoteric/config.json)",
+        `  --base-url <url>      API base URL override (default: AESOTERIC_BASE_URL, config, or ${DEFAULT_AESOTERIC_BASE_URL})`,
+        "  --config <path>       Custom config file path (default: ~/.config/aesoteric/config.json)",
+        "  --help, -h            Show this help",
+      ].join("\n") + "\n",
+    );
+    return EXIT_OK;
+  }
+
+  const effective = resolveEffectiveSettings(
+    {
+      apiKey: values["api-key"],
+      baseUrl: values["base-url"],
+    },
+    values.config,
+  );
+
+  if (!effective.apiKey) {
+    throw new Error(
+      "No API key configured. Run 'aesoteric login --api-key <key>' or set AESOTERIC_API_KEY.",
+    );
+  }
+
+  const result = await fetchAccountInfo({
+    apiKey: effective.apiKey,
+    baseUrl: effective.baseUrl,
+    abortSignal,
+  });
+
+  if (values.json) {
+    const payload = {
+      source: result.source,
+      endpoint: result.endpoint,
+      ...(result.fallbackReason ? { fallback_reason: result.fallbackReason } : {}),
+      data: result.data,
+    };
+    out(JSON.stringify(payload, null, 2) + "\n");
+    return EXIT_OK;
+  }
+
+  out(formatAccountInfo(result) + "\n");
   return EXIT_OK;
 }
 
@@ -1238,6 +1317,9 @@ export async function runCli(
 
   try {
     if (subcommand === "login") return await runLoginCommand(rest, io);
+    if (subcommand === "account" || subcommand === "whoami") {
+      return await runAccountCommand(rest, io, combinedSignal);
+    }
     if (subcommand === "review") return await runReviewCommand(rest, explicit, io, combinedSignal);
     if (subcommand === "ultrareview") return await runUltrareviewCommand(rest, io, combinedSignal);
     if (subcommand === "agent") return await runAgentCommand(rest, io, combinedSignal);
