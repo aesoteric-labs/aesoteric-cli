@@ -348,6 +348,13 @@ async function runAccountCommand(
     return EXIT_OK;
   }
 
+  if (values["api-key"] !== undefined && !values["api-key"].trim()) {
+    throw new Error("Invalid --api-key: value must not be empty.");
+  }
+  if (values["base-url"] !== undefined && !values["base-url"].trim()) {
+    throw new Error("Invalid --base-url: value must not be empty.");
+  }
+
   const effective = resolveEffectiveSettings(
     {
       apiKey: values["api-key"],

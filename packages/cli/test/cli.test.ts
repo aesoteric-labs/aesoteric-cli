@@ -460,7 +460,14 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       if (auth === `Bearer ${secretCapped}`) {
         if (req.url === "/v1/account") {
           res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { message: "Uncapped API key required." } }));
+          res.end(
+            JSON.stringify({
+              error: {
+                message: "Account inspection details require an uncapped API key.",
+                code: "insufficient_key_permissions",
+              },
+            }),
+          );
           return;
         }
         if (req.url === "/v1/key") {
@@ -469,10 +476,11 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
             JSON.stringify({
               data: {
                 label: "ci-capped",
-                key_hint: "sk-...2222",
+                key_hint: "2222",
                 usage: 3.5,
                 limit: 10.0,
                 limit_remaining: 6.5,
+                is_free_tier: false,
                 can_spend: true,
                 spend_blocked_reason: null,
                 remaining_usd: 6.5,
@@ -490,7 +498,7 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
             JSON.stringify({
               data: {
                 account: { slug: "wallet-cfg", type: "wallet", suspended: false, is_free_tier: true },
-                key: { label: "cfg-key", key_hint: "sk-...3333" },
+                key: { label: "cfg-key", key_hint: "3333" },
                 staking: {
                   wallet: walletAddr,
                   staked_aikek: 0,
@@ -518,13 +526,12 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
               account: {
                 slug: auth === `Bearer ${secretFromFlag}` ? "from-flag" : "from-env",
                 type: "email",
-                tier: "Build",
                 suspended: false,
                 is_free_tier: false,
               },
               key: {
                 label: auth === `Bearer ${secretFromFlag}` ? "flag-key" : "env-key",
-                key_hint: auth === `Bearer ${secretFromFlag}` ? "sk-...9999" : "sk-...6666",
+                key_hint: auth === `Bearer ${secretFromFlag}` ? "9999" : "6666",
               },
               staking: {
                 wallet: null,
@@ -586,8 +593,28 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       });
       assert.equal(cfgCode, EXIT_OK);
       assert.match(cfgOut, /wallet-cfg \(wallet, tier: Free, status: active\)/);
+      assert.match(cfgOut, /cfg-key \(\.\.\.3333\) — uncapped/);
       assert.match(cfgOut, new RegExp(`No AIKEK staked on ${walletAddr}`));
       assert.doesNotMatch(cfgOut, new RegExp(secretFromConfig));
+
+      // 3b. Explicit empty --api-key "" or --base-url "" must fail instead of falling back to config/env
+      let emptyKeyErr = "";
+      assert.equal(
+        await runCli(["account", "--api-key", "", "--config", cfgPath], {
+          io: { stdout: () => {}, stderr: (s) => (emptyKeyErr += s) },
+        }),
+        EXIT_ERROR,
+      );
+      assert.match(emptyKeyErr, /Invalid --api-key: value must not be empty/);
+
+      let emptyUrlErr = "";
+      assert.equal(
+        await runCli(["account", "--base-url", "   ", "--config", cfgPath], {
+          io: { stdout: () => {}, stderr: (s) => (emptyUrlErr += s) },
+        }),
+        EXIT_ERROR,
+      );
+      assert.match(emptyUrlErr, /Invalid --base-url: value must not be empty/);
 
       // 4. Env overrides config; `whoami` alias matches `account`
       process.env.AESOTERIC_API_KEY = secretFromEnv;
@@ -596,7 +623,7 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
         io: { stdout: (s) => (whoamiOut += s), stderr: () => {} },
       });
       assert.equal(whoamiCode, EXIT_OK);
-      assert.match(whoamiOut, /from-env \(email, tier: Build, status: active\)/);
+      assert.match(whoamiOut, /from-env \(email, tier: Paid, status: active\)/);
       assert.doesNotMatch(whoamiOut, new RegExp(secretFromEnv));
 
       // 5. --api-key flag overrides env + --json mode has zero raw API key
@@ -622,7 +649,8 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       );
       assert.equal(cappedCode, EXIT_OK);
       assert.match(cappedText, /budget-capped/i);
-      assert.match(cappedText, /ci-capped \(sk-\.\.\.2222\) — limit: \$10\.00 \(\$6\.50 remaining, \$3\.50 used\)/);
+      assert.doesNotMatch(cappedText, /Account:\s+\(unknown\)/);
+      assert.match(cappedText, /ci-capped \(\.\.\.2222\) — limit: \$10\.00 \(\$6\.50 remaining, \$3\.50 used\)/);
       assert.doesNotMatch(cappedText, new RegExp(secretCapped));
 
       let cappedJson = "";
