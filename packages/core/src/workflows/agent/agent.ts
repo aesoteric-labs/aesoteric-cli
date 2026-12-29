@@ -153,6 +153,11 @@ export interface AgentWorkflowResult {
 export async function runAgentWorkflow(
   request: AgentWorkflowRequest,
 ): Promise<AgentWorkflowResult> {
+  if (request.abortSignal?.aborted) {
+    throw request.abortSignal.reason instanceof Error
+      ? request.abortSignal.reason
+      : new Error("Agent workflow aborted before start");
+  }
   const startedAt = Date.now();
   const repoPath = fs.realpathSync(request.repoPath);
 
@@ -322,16 +327,41 @@ export async function runAgentWorkflow(
         });
       }, context);
 
-      const sub = await root.submit(
-        { type: "input", content: finalUserPrompt, requestId: "agent:run" },
-        context,
-      );
-      const settled = await sub.wait(context);
+      const onAbort = () => {
+        void root.abort(context).catch(() => {});
+      };
+      if (request.abortSignal) {
+        if (request.abortSignal.aborted) {
+          onAbort();
+        } else {
+          request.abortSignal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+
+      let settled;
+      try {
+        const sub = await root.submit(
+          { type: "input", content: finalUserPrompt, requestId: "agent:run" },
+          context,
+        );
+        settled = await sub.wait(context);
+      } finally {
+        if (request.abortSignal) {
+          request.abortSignal.removeEventListener("abort", onAbort);
+        }
+      }
+
+      const recorded = submissions.get(root.id);
+      if (!recorded && request.abortSignal?.aborted) {
+        throw request.abortSignal.reason instanceof Error
+          ? request.abortSignal.reason
+          : new Error("Agent workflow aborted");
+      }
+
       const [usage, turnMetrics] = await Promise.all([
         readConversationUsage(harness, root.id, context),
         readConversationTurnMetrics(harness, root.id, context),
       ]);
-      const recorded = submissions.get(root.id);
 
       return {
         summary:

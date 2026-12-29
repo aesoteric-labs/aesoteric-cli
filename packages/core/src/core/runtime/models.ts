@@ -44,7 +44,7 @@ export const DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso";
 export const DEFAULT_TEMPERATURE = 1.0;
 export const DEFAULT_TOP_P = 0.95;
 export const DEFAULT_MAX_TOKENS = 131_072;
-export const DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 8_192;
+export const DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 32_768;
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 export const MIN_THINKING_OUTPUT_HEADROOM_TOKENS = 65_536;
 export const DEFAULT_STREAM_TIMEOUT_MS = 300_000; // 5-minute idle-chunk timeout
@@ -57,27 +57,28 @@ export const DEFAULT_EFFORT: ReasoningEffort = "high";
 export const DEFAULT_FINDER_EFFORT: ReasoningEffort = DEFAULT_EFFORT;
 export const DEFAULT_VERIFIER_EFFORT: ReasoningEffort = DEFAULT_EFFORT;
 
-export const DEFAULT_MAX_TURNS_FINDER = 7;
+export const DEFAULT_MAX_TURNS_FINDER = 20;
 export const DEFAULT_MAX_TURNS_FINDER_BY_LEVEL: Readonly<Record<ResolvedReviewLevel, number>> = {
-  quick: 5,
-  standard: 7,
-  deep: 9,
+  quick: 12,
+  standard: 20,
+  deep: 30,
 };
-export const DEFAULT_MAX_TURNS_VERIFIER = 3;
-export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 4;
-export const DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 2;
+export const DEFAULT_MAX_TURNS_VERIFIER = 12;
+export const DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 12;
+export const DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 6;
 export const DEFAULT_MIN_CONFIDENCE = 80;
 export const DEFAULT_FINDER_CONCURRENCY = 3;
 export const DEFAULT_VERIFIER_CONCURRENCY = 4;
 
 export function resolveFinderMaxTurns(
-  level: ResolvedReviewLevel,
+  level: ResolvedReviewLevel | "ultra",
   explicitMaxTurns?: number,
 ): number {
   if (explicitMaxTurns !== undefined) {
     return Math.max(1, Math.floor(explicitMaxTurns));
   }
-  return DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level] ?? DEFAULT_MAX_TURNS_FINDER;
+  const normalized: ResolvedReviewLevel = level === "ultra" ? "deep" : level;
+  return DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[normalized] ?? DEFAULT_MAX_TURNS_FINDER;
 }
 
 export function mapEffortToThinkingLevel(effort: ReasoningEffort): ModelThinkingLevel {

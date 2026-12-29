@@ -150,7 +150,7 @@ export class GitHubActionClient {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${this.token}`,
           "x-github-api-version": "2022-11-28",
-          "user-agent": "aesoteric-action/0.1",
+          "user-agent": "aesoteric-action/1.1.0",
           ...(body !== undefined ? { "content-type": "application/json" } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

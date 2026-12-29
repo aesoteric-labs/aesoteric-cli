@@ -42475,6 +42475,9 @@ var init_node4 = __esm({
 });
 
 // ../core/dist/core/schema/types.js
+function normalizeReviewLevelSetting(level) {
+  return level === "ultra" ? "deep" : level;
+}
 var FINDING_SEVERITY_ORDER = {
   critical: 4,
   high: 3,
@@ -54929,15 +54932,15 @@ init_ids();
 init_scan();
 
 // ../core/dist/core/runtime/models.js
-var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 8192, DEFAULT_CONTEXT_WINDOW = 1048576;
+var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 32768, DEFAULT_CONTEXT_WINDOW = 1048576;
 var DEFAULT_STREAM_TIMEOUT_MS = 3e5, DEFAULT_PER_TURN_TIMEOUT_MS = 12e5, DEFAULT_REVIEW_TIMEOUT_MS = 24e5, DEFAULT_PREWARM_FALLBACK_MS = 3e4, DEFAULT_EFFORT = "high";
-var DEFAULT_MAX_TURNS_FINDER = 7, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
-  quick: 5,
-  standard: 7,
-  deep: 9
-}, DEFAULT_MAX_TURNS_VERIFIER = 3, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 4, DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 2, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 4;
+var DEFAULT_MAX_TURNS_FINDER = 20, DEFAULT_MAX_TURNS_FINDER_BY_LEVEL = {
+  quick: 12,
+  standard: 20,
+  deep: 30
+}, DEFAULT_MAX_TURNS_VERIFIER = 12, DEFAULT_SOFT_WRAP_UP_AFTER_TURNS = 12, DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS = 6, DEFAULT_MIN_CONFIDENCE = 80, DEFAULT_FINDER_CONCURRENCY = 3, DEFAULT_VERIFIER_CONCURRENCY = 4;
 function resolveFinderMaxTurns(level, explicitMaxTurns) {
-  return explicitMaxTurns !== void 0 ? Math.max(1, Math.floor(explicitMaxTurns)) : DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level] ?? DEFAULT_MAX_TURNS_FINDER;
+  return explicitMaxTurns !== void 0 ? Math.max(1, Math.floor(explicitMaxTurns)) : DEFAULT_MAX_TURNS_FINDER_BY_LEVEL[level === "ultra" ? "deep" : level] ?? DEFAULT_MAX_TURNS_FINDER;
 }
 function mapEffortToThinkingLevel(effort) {
   return effort === "none" ? "off" : effort;
@@ -57075,10 +57078,8 @@ ${out}` }] };
 
 // ../core/dist/workflows/review/pipeline.js
 import fs13 from "node:fs";
-var DEFAULT_MAX_TURNS_TRIAGE = 4, DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2, DEFAULT_MAX_TOTAL_FINDERS = 5, SMALL_DIFF_MAX_FILES = 2, SMALL_DIFF_MAX_LINES = 150, SMALL_DIFF_MAX_TOTAL_FINDERS = 2, STAGE1_WRAP_UP_BUDGET_FRACTION = 0.4, STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.65, STAGE2_WRAP_UP_BUDGET_FRACTION = 0.75;
-function isSmallDiffPr(snapshot) {
-  return snapshot.changedFiles.length <= SMALL_DIFF_MAX_FILES && snapshot.nonLockfileChangedLines <= SMALL_DIFF_MAX_LINES;
-}
+var DEFAULT_MAX_TURNS_TRIAGE = 4, DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2, DEFAULT_MAX_TOTAL_FINDERS = 5;
+var STAGE1_WRAP_UP_BUDGET_FRACTION = 0.65, STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.8, STAGE2_WRAP_UP_BUDGET_FRACTION = 0.85;
 var OPERATOR_INSTRUCTIONS_STAGE_REMINDER = "**Operator Instructions Active:** Follow the trusted `<operator_instructions>` block in the system prompt alongside this brief (while still upholding read-only and concrete code-verification rules).", FINDER_BATCHING_AND_CONVERGENCE = [
   "### Execution Discipline (Parallel Batching & Convergence)",
   "- **Batch independent tool calls in parallel:** Our runtime executes parallel tool calls concurrently. Whenever you need multiple independent lookups (`read_file`, `grep_code`, `find_symbol`, `git_diff`, `git_blame`, `git_show`), emit them **together in a single turn** instead of issuing 1 tool call per turn.",
@@ -57204,7 +57205,10 @@ var HIGH_RISK_PATH_RE = /(?:^|[\/._-])(auth|oauth|billing|stripe|payment|settlem
 };
 function classifyReviewLevel(snapshot, requestedLevel = "auto") {
   if (requestedLevel !== "auto")
-    return { level: requestedLevel, reason: "explicit override" };
+    return {
+      level: normalizeReviewLevelSetting(requestedLevel),
+      reason: requestedLevel === "ultra" ? "explicit override (ultra -> deep)" : "explicit override"
+    };
   let highRiskFiles = snapshot.changedFileStats.filter((s) => !s.filtered).filter((s) => HIGH_RISK_PATH_RE.test(s.path)), lines2 = snapshot.nonLockfileChangedLines;
   return highRiskFiles.length > 0 ? {
     level: "deep",
@@ -57212,32 +57216,31 @@ function classifyReviewLevel(snapshot, requestedLevel = "auto") {
   } : lines2 >= 400 ? {
     level: "deep",
     reason: `auto: ${lines2} non-lockfile changed lines (>= 400)`
-  } : lines2 <= 40 ? {
-    level: "quick",
-    reason: `auto: ${lines2} non-lockfile changed lines (<= 40) with no high-risk paths`
   } : {
     level: "standard",
     reason: `auto: ${lines2} non-lockfile changed lines`
   };
 }
-function selectFinderLenses(level, options) {
-  return level === "quick" ? [QUICK_UNIFIED_LENS] : options?.smallDiff ? [FINDER_LENSES[0], FINDER_LENSES[2]] : level === "deep" ? [...FINDER_LENSES, ARCHITECTURE_CONTRACTS_LENS] : [...FINDER_LENSES];
+function selectFinderLenses(level, _options) {
+  let normalized = level === "ultra" ? "deep" : level;
+  return normalized === "quick" ? [QUICK_UNIFIED_LENS] : normalized === "deep" ? [...FINDER_LENSES, ARCHITECTURE_CONTRACTS_LENS] : [...FINDER_LENSES];
 }
 function buildTriagePrompt(snapshot, requestedLevel, deterministicHint, options) {
-  let diffInlined = options?.diffInlined ?? !0, smallDiff = isSmallDiffPr(snapshot), levelConstraint = requestedLevel !== "auto" ? `**Operator Override:** The caller explicitly requested \`--level ${requestedLevel}\`. You MUST set \`review_level: "${requestedLevel}"\` and size your specialist team accordingly (` + (requestedLevel === "quick" ? "1 focused unified specialist, rollouts=1" : smallDiff ? `at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} crisp, non-overlapping specialists with rollouts=1` : requestedLevel === "standard" ? "2-3 crisp, non-overlapping specialists" : "3-4 crisp, non-overlapping specialists") + ")." : `**Auto Level Selection:** Heuristic baseline suggests \`${deterministicHint.level}\` (${deterministicHint.reason}), based on ${snapshot.changedFiles.length} changed file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile changed line(s). Choose the true \`review_level\` (\`quick\`, \`standard\`, or \`deep\`) from the actual code risk.`, lines2 = [
+  let diffInlined = options?.diffInlined ?? !0, normalizedRequested = normalizeReviewLevelSetting(requestedLevel), levelConstraint = normalizedRequested !== "auto" ? `**Operator Override:** The caller explicitly requested \`--level ${requestedLevel}\`${requestedLevel === "ultra" ? " (mapped to `deep`)" : ""}. You MUST set \`review_level: "${normalizedRequested}"\` and size your specialist team accordingly (` + (normalizedRequested === "quick" ? "1 focused unified specialist, rollouts=1" : normalizedRequested === "standard" ? "2-3 crisp, non-overlapping specialists" : "3-4 crisp, non-overlapping specialists with dual-rollout security coverage") + ")." : `**Auto Level Selection:** Heuristic baseline suggests \`${deterministicHint.level}\` (${deterministicHint.reason}), based on ${snapshot.changedFiles.length} changed file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile changed line(s). Choose \`standard\` or \`deep\` based on actual code risk (\`quick\` is reserved strictly for explicit operator \`--level quick\` opt-in; never downgrade small diffs or high-risk changes to 1-specialist \`quick\`).`, lines2 = [
     "## Your Role: Stage 0 \u2014 Dynamic Triage Orchestrator",
     "",
-    diffInlined ? "The complete PR diff is already included above. Do NOT call any file-reading or search tools \u2014 immediately call `submit_triage` on this turn with 2\u20134 crisp, non-overlapping specialist briefs (designing an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers**, or 1 unified specialist for trivial `quick` PRs)." : `Inspect the untrusted PR snapshot above (manifest and diff stat; if you need \`git_diff(path=...)\` or \`read_file(...)\` to clarify ambiguous risk on key files, batch independent lookups in parallel in a single turn and stay well within ${DEFAULT_MAX_TURNS_TRIAGE} turns) and design an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers** (or 1 unified specialist for trivial \`quick\` PRs).`,
+    diffInlined ? "The complete PR diff is already included above. Do NOT call any file-reading or search tools \u2014 immediately call `submit_triage` on this turn with 2\u20134 crisp, non-overlapping specialist briefs (designing an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers**, or 1 unified specialist only when the operator explicitly requested `quick`)." : `Inspect the untrusted PR snapshot above (manifest and diff stat; if you need \`git_diff(path=...)\` or \`read_file(...)\` to clarify ambiguous risk on key files, batch independent lookups in parallel in a single turn and stay well within ${DEFAULT_MAX_TURNS_TRIAGE} turns) and design an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers** (or 1 unified specialist only when the operator explicitly requested \`quick\`).`,
     "",
     levelConstraint,
     "",
     "### Specialist Roster Design Rules",
-    "1. **Right-Size & Avoid Overlap (Target 2\u20134 Specialists):** Do NOT over-spawn redundant or overlapping specialists on small 2\u20134 file PRs. Give each specialist a unique slug `id`, a clear `label`, the concrete `focus_files` from the PR manifest it should prioritize, and a razor-sharp `focus_prompt` naming the exact invariants, callers, failure modes, edge cases, wiring, or rollout hazards to inspect.",
+    "1. **Full Multi-Perspective Coverage Without Overlap (Target 2\u20134 Specialists):** Give each specialist a unique slug `id`, a clear `label`, the concrete `focus_files` from the PR manifest it should prioritize, and a razor-sharp `focus_prompt` naming the exact invariants, callers, failure modes, edge cases, wiring, or rollout hazards to inspect.",
     '2. **Mandatory Security Coverage:** Whenever `review_level !== "quick"` OR `is_high_risk === true`, you MUST include **1 specialist with `is_security: true`** dedicated to Daybreak attack-path security auditing grounded in `<threat_model>`. (`submit_triage` will reject non-quick / high-risk plans missing an `is_security: true` specialist.)',
-    `3. **Surgical Multi-Rollout (Security Primary Only):** Reserve \`rollouts: 2\` **ONLY for the single primary \`is_security: true\` specialist** when \`is_high_risk === true\` or \`review_level === "deep"\` so two independent stochastic rollouts converge on subtle attack paths. Set \`rollouts: 1\` for all non-security specialists (total Finder runs are capped at ${DEFAULT_MAX_TOTAL_FINDERS}).`,
-    '4. **Avoid Bloat on Trivial PRs:** For small, low-risk PRs (`review_level: "quick"`, `is_high_risk: false`), emit 1 crisp unified specialist with `rollouts: 1`.'
+    `3. **Surgical Multi-Rollout (Security Primary Only):** Reserve \`rollouts: 2\` **ONLY for the single primary \`is_security: true\` specialist** when \`is_high_risk === true\` or \`review_level === "deep"\` so two independent stochastic rollouts converge on subtle attack paths (including on small high-risk PRs). Set \`rollouts: 1\` for all non-security specialists (total Finder runs are capped at ${DEFAULT_MAX_TOTAL_FINDERS}).`,
+    "4. **Explicit Quick Mode Only:** Emit 1 unified specialist with `rollouts: 1` ONLY when the operator explicitly requested `--level quick`.",
+    "5. **Terminate Cleanly:** Call `submit_triage` ONCE as soon as your plan is ready (do NOT call `submit_findings` or `submit_verification`)."
   ];
-  return smallDiff ? lines2.push(`5. **Small-Diff Specialist Budget (ENFORCED):** This PR changes only ${snapshot.changedFiles.length} file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile line(s) (<= ${SMALL_DIFF_MAX_FILES} files and <= ${SMALL_DIFF_MAX_LINES} lines). Emit **at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} specialist(s)** with \`rollouts: 1\` (e.g., 1 primary correctness/wiring specialist + 1 security specialist if high-risk, or 1 unified specialist if low-risk). Extra specialists or \`rollouts: 2\` will be capped to ${SMALL_DIFF_MAX_TOTAL_FINDERS} total Finder runs.`, "6. **Terminate Cleanly:** Call `submit_triage` ONCE as soon as your plan is ready (do NOT call `submit_findings` or `submit_verification`).") : lines2.push("5. **Terminate Cleanly:** Call `submit_triage` ONCE as soon as your plan is ready (do NOT call `submit_findings` or `submit_verification`)."), options?.hasOperatorInstructions && lines2.push("", OPERATOR_INSTRUCTIONS_STAGE_REMINDER), lines2.join(`
+  return options?.hasOperatorInstructions && lines2.push("", OPERATOR_INSTRUCTIONS_STAGE_REMINDER), lines2.join(`
 `);
 }
 function buildDynamicFinderPrompt(spec, rolloutIndex, totalRollouts, options) {
@@ -57290,12 +57293,12 @@ function buildDynamicFinderPrompt(spec, rolloutIndex, totalRollouts, options) {
 `);
 }
 function expandTriageSpecialistsToFinders(triage, options = {}) {
-  let smallDiff = !!options.smallDiff, allowMultiRollout = smallDiff ? !1 : options.allowMultiRollout ?? !0, requestedMax = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS), maxTotalFinders = smallDiff ? Math.min(requestedMax, SMALL_DIFF_MAX_TOTAL_FINDERS) : requestedMax, effectiveLevel = options.requestedLevel && options.requestedLevel !== "auto" ? options.requestedLevel : triage.review_level, specialistCap = Math.min(5, maxTotalFinders), specialists = triage.specialists.slice(0, specialistCap);
-  if (triage.specialists.length > specialistCap && specialistCap >= 2 && options.requestedLevel !== "quick" && !specialists.some((s) => s.is_security)) {
+  let allowMultiRollout = options.allowMultiRollout ?? !0, maxTotalFinders = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS), normalizedRequested = options.requestedLevel ? normalizeReviewLevelSetting(options.requestedLevel) : void 0, effectiveLevel = normalizedRequested && normalizedRequested !== "auto" ? normalizedRequested : triage.review_level, specialistCap = Math.min(5, maxTotalFinders), specialists = triage.specialists.slice(0, specialistCap);
+  if (triage.specialists.length > specialistCap && specialistCap >= 2 && normalizedRequested !== "quick" && !specialists.some((s) => s.is_security)) {
     let primarySecurity = triage.specialists.find((s) => s.is_security);
     primarySecurity && (specialists = [...specialists.slice(0, specialistCap - 1), primarySecurity]);
   }
-  options.requestedLevel === "quick" && specialists.length > 1 && (specialists = specialists.slice(0, 1));
+  normalizedRequested === "quick" && specialists.length > 1 && (specialists = specialists.slice(0, 1));
   let primarySecurityIdx = allowMultiRollout && effectiveLevel !== "quick" && (triage.is_high_risk || effectiveLevel === "deep") ? specialists.findIndex((spec) => spec.is_security) : -1, remainingExtras = Math.max(0, maxTotalFinders - specialists.length), finalRollouts = specialists.map((_, idx) => idx === primarySecurityIdx && remainingExtras >= 1 ? 2 : 1), briefOpts = options.hasOperatorInstructions ? { hasOperatorInstructions: !0 } : void 0, runs = [];
   return specialists.forEach((spec, idx) => {
     if (finalRollouts[idx] === 2)
@@ -57838,8 +57841,8 @@ async function runAesotericReview(request2) {
     repoPath: request2.repoPath,
     changedFiles: snapshot.changedFiles
   }), log(`Static analysis overlay: toolsRun=[${snapshot.staticAnalysis.toolsRun.join(",")}] unavailable=[${snapshot.staticAnalysis.toolsUnavailable.join(",")}] hints=${snapshot.staticAnalysis.hints.length}`));
-  let deterministicLevel = classifyReviewLevel(snapshot, requestedLevel), smallDiff = isSmallDiffPr(snapshot), fallbackLenses = selectFinderLenses(deterministicLevel.level, { smallDiff }), sharedSystemPrompt = buildTrustedSystemPrompt(snapshot, normalizedExtraInstructions), sharedUserPrPrefix = buildSharedUserPrPrefix(snapshot, inlineDiffMaxChars), diffInlined = snapshot.unifiedDiff.length <= inlineDiffMaxChars;
-  log(`Built shared prefix (system=${sharedSystemPrompt.length} chars, userPrPrefix=${sharedUserPrPrefix.length} chars, diff=${snapshot.unifiedDiff.length} chars [${diffInlined ? "inline" : "manifest-only"}], triage=${enableTriage}, multiRollout=${enableMultiRollout}, tieBreaker=${enableTieBreaker}, smallDiff=${smallDiff}, operatorInstructions=${hasOperatorInstructions}, fallbackLevel=${deterministicLevel.level} [${deterministicLevel.reason}], files=${snapshot.changedFiles.length}, lines=${snapshot.nonLockfileChangedLines}, filtered=${snapshot.filteredLockfiles.length}, instructions=[${snapshot.instructions.loadedFiles.join(",")}], threat_model=${snapshot.threatModel.source})`, "init");
+  let deterministicLevel = classifyReviewLevel(snapshot, requestedLevel), fallbackLenses = selectFinderLenses(deterministicLevel.level), sharedSystemPrompt = buildTrustedSystemPrompt(snapshot, normalizedExtraInstructions), sharedUserPrPrefix = buildSharedUserPrPrefix(snapshot, inlineDiffMaxChars), diffInlined = snapshot.unifiedDiff.length <= inlineDiffMaxChars;
+  log(`Built shared prefix (system=${sharedSystemPrompt.length} chars, userPrPrefix=${sharedUserPrPrefix.length} chars, diff=${snapshot.unifiedDiff.length} chars [${diffInlined ? "inline" : "manifest-only"}], triage=${enableTriage}, multiRollout=${enableMultiRollout}, tieBreaker=${enableTieBreaker}, operatorInstructions=${hasOperatorInstructions}, fallbackLevel=${deterministicLevel.level} [${deterministicLevel.reason}], files=${snapshot.changedFiles.length}, lines=${snapshot.nonLockfileChangedLines}, filtered=${snapshot.filteredLockfiles.length}, instructions=[${snapshot.instructions.loadedFiles.join(",")}], threat_model=${snapshot.threatModel.source})`, "init");
   let prewarmDone = !1, resolvePrewarm, prewarmPromise = new Promise((resolve3) => {
     resolvePrewarm = () => {
       prewarmDone || (prewarmDone = !0, resolve3());
@@ -58258,7 +58261,6 @@ async function runAesotericReview(request2) {
             allowMultiRollout: task.input.enableMultiRollout,
             maxTotalFinders: DEFAULT_MAX_TOTAL_FINDERS,
             requestedLevel: task.input.requestedLevel,
-            smallDiff: task.input.smallDiff,
             hasOperatorInstructions: task.input.hasOperatorInstructions
           });
           triageCtx = {
@@ -58267,7 +58269,7 @@ async function runAesotericReview(request2) {
             triageDurationMs,
             triageRationale: triageResult.triage.rationale,
             reviewLevel: expanded.effectiveLevel,
-            reviewLevelReason: task.input.requestedLevel !== "auto" ? `triage (override: ${task.input.requestedLevel}): ${triageResult.triage.rationale}` : `triage: ${triageResult.triage.rationale}`,
+            reviewLevelReason: task.input.requestedLevel !== "auto" ? `triage (override: ${task.input.requestedLevel}${task.input.requestedLevel === "ultra" ? " -> deep" : ""}): ${triageResult.triage.rationale}` : `triage: ${triageResult.triage.rationale}`,
             specialistsCount: new Set(expanded.runs.map((r) => r.specialistId)).size
           }, finderLaunchSpecs = expanded.runs.map((r) => ({ lens: r.lens, brief: r.brief })), usePrewarmBarrier = !1;
         } else
@@ -58690,7 +58692,6 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
       enableMultiRollout,
       enableTieBreaker,
       requestedLevel,
-      smallDiff,
       hasOperatorInstructions,
       fallbackLevel: deterministicLevel.level,
       fallbackLevelReason: deterministicLevel.reason,
@@ -59123,6 +59124,8 @@ function validateJsonAgainstSchema(value2, schema) {
   }
 }
 async function runAgentWorkflow(request2) {
+  if (request2.abortSignal?.aborted)
+    throw request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason : new Error("Agent workflow aborted before start");
   let startedAt = Date.now(), repoPath = fs14.realpathSync(request2.repoPath), writeEnabled = request2.writeAuthorization?.mode === "write";
   writeEnabled && assertWriteAuthorized(request2.writeAuthorization);
   let headSha = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"]).catch(() => "HEAD")).trim() || "HEAD", writtenFiles = [], executedCommands = [], untrustedBlocks = [], untrustedTagNames = [];
@@ -59232,10 +59235,24 @@ ${request2.prompt}` : request2.prompt, readonlyTools = (createReviewExtension({
         maxTurns
       });
     }, context);
-    let settled2 = await (await root.submit({ type: "input", content: finalUserPrompt, requestId: "agent:run" }, context)).wait(context), [usage, turnMetrics] = await Promise.all([
+    let onAbort = () => {
+      root.abort(context).catch(() => {
+      });
+    };
+    request2.abortSignal && (request2.abortSignal.aborted ? onAbort() : request2.abortSignal.addEventListener("abort", onAbort, { once: !0 }));
+    let settled2;
+    try {
+      settled2 = await (await root.submit({ type: "input", content: finalUserPrompt, requestId: "agent:run" }, context)).wait(context);
+    } finally {
+      request2.abortSignal && request2.abortSignal.removeEventListener("abort", onAbort);
+    }
+    let recorded = submissions.get(root.id);
+    if (!recorded && request2.abortSignal?.aborted)
+      throw request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason : new Error("Agent workflow aborted");
+    let [usage, turnMetrics] = await Promise.all([
       readConversationUsage(harness, root.id, context),
       readConversationTurnMetrics(harness, root.id, context)
-    ]), recorded = submissions.get(root.id);
+    ]);
     return {
       summary: recorded?.summary ?? (settled2.status === "done" ? "Agent completed without explicit summary." : `Agent ended with status=${settled2.status}.`),
       ...recorded?.output !== void 0 ? { output: recorded.output } : {},
@@ -59581,15 +59598,15 @@ ${eventPayload.issue?.body ?? ""}` : void 0), isInteractiveEvent = eventName ===
       isForkPr
     };
   }
-  return eventName === "pull_request" || eventName === "pull_request_target" ? inputs.prompt.trim().length > 0 ? {
+  return eventName === "pull_request" || eventName === "pull_request_target" ? inputs.jsonSchema ? {
     mode: "agent",
-    reason: `Explicit prompt supplied on ${eventName}`,
+    reason: `Explicit json_schema supplied on ${eventName}`,
     ...issueNumber !== void 0 ? { issueNumber } : {},
     isPullRequest: !0,
     isForkPr
   } : {
     mode: "review",
-    reason: `Automatic multi-agent PR code review on ${eventName}`,
+    reason: inputs.prompt.trim().length > 0 ? `Automatic multi-agent PR code review with extra instructions on ${eventName}` : `Automatic multi-agent PR code review on ${eventName}`,
     ...issueNumber !== void 0 ? { issueNumber } : {},
     isPullRequest: !0,
     isForkPr
@@ -59819,7 +59836,7 @@ var GitHubActionClient = class {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${this.token}`,
           "x-github-api-version": "2022-11-28",
-          "user-agent": "aesoteric-action/0.1",
+          "user-agent": "aesoteric-action/1.1.0",
           ...body !== void 0 ? { "content-type": "application/json" } : {}
         },
         ...body !== void 0 ? { body: JSON.stringify(body) } : {},
@@ -59981,7 +59998,7 @@ function writeStepSummary(summaryPath, markdown, explicitSecrets = []) {
 }
 
 // src/runner.ts
-var VALID_MODES = /* @__PURE__ */ new Set(["auto", "review", "agent", "tag"]), VALID_EFFORTS = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]), VALID_LEVELS = /* @__PURE__ */ new Set(["auto", "quick", "standard", "deep"]), DEFAULT_ACTION_AGENT_MAX_TURNS = 40, DEFAULT_ACTION_TIMEOUT_MINUTES = 15, MIN_ACTION_TIMEOUT_MINUTES = 1, MAX_ACTION_TIMEOUT_MINUTES = 120, SOFT_TIMEOUT_GRACE_MS = 9e4, MIN_SOFT_REVIEW_TIMEOUT_MS = 6e4;
+var VALID_MODES = /* @__PURE__ */ new Set(["auto", "review", "agent", "tag"]), VALID_EFFORTS = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]), VALID_LEVELS = /* @__PURE__ */ new Set(["auto", "quick", "standard", "deep", "ultra"]), DEFAULT_ACTION_AGENT_MAX_TURNS = 40, DEFAULT_ACTION_TIMEOUT_MINUTES = 30, MIN_ACTION_TIMEOUT_MINUTES = 1, MAX_ACTION_TIMEOUT_MINUTES = 120, SOFT_TIMEOUT_GRACE_MS = 9e4, MIN_SOFT_REVIEW_TIMEOUT_MS = 6e4;
 function computeSoftReviewTimeoutMs(timeoutMinutes = DEFAULT_ACTION_TIMEOUT_MINUTES) {
   let clampedMinutes = Math.max(
     MIN_ACTION_TIMEOUT_MINUTES,
@@ -60020,7 +60037,7 @@ function parseActionInputsFromEnv(env = process.env) {
     throw new Error(`Invalid effort: ${JSON.stringify(rawEffort)}`);
   let rawLevel = (readInput(env, "level") || "auto").toLowerCase();
   if (!VALID_LEVELS.has(rawLevel))
-    throw new Error(`Invalid level: ${JSON.stringify(rawLevel)} (expected auto|quick|standard|deep)`);
+    throw new Error(`Invalid level: ${JSON.stringify(rawLevel)} (expected auto|quick|standard|deep|ultra)`);
   let rawFailOn = readInput(env, "fail_on").toLowerCase(), failOn;
   if (rawFailOn) {
     if (!isFindingSeverity(rawFailOn))
@@ -60228,9 +60245,9 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
       threatModelPath: inputs.threatModelPath,
       staticCheck: inputs.staticCheck,
       isRemoteUntrusted: detected.isPullRequest
-    }), timeoutMinutes = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES, reviewTimeoutMs = options.reviewTimeoutMs !== void 0 ? Math.max(1, Math.floor(options.reviewTimeoutMs)) : computeSoftReviewTimeoutMs(timeoutMinutes), extraInstructions = inputs.prompt.trim() || void 0;
+    }), timeoutMinutes2 = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES, reviewTimeoutMs = options.reviewTimeoutMs !== void 0 ? Math.max(1, Math.floor(options.reviewTimeoutMs)) : computeSoftReviewTimeoutMs(timeoutMinutes2), extraInstructions = inputs.prompt.trim() || void 0;
     logProgress(
-      `Starting review mode (event=${ctx.eventName}${detected.issueNumber !== void 0 ? `, pr=#${detected.issueNumber}` : ""}, model=${inputs.model}, effort=${inputs.effort}, level=${inputs.level}, maxTurns=${inputs.maxTurns ?? "auto"}, timeout=${timeoutMinutes}m [soft-deadline=${(reviewTimeoutMs / 1e3).toFixed(0)}s], extraInstructions=${!!extraInstructions})`
+      `Starting review mode (event=${ctx.eventName}${detected.issueNumber !== void 0 ? `, pr=#${detected.issueNumber}` : ""}, model=${inputs.model}, effort=${inputs.effort}, level=${inputs.level}, maxTurns=${inputs.maxTurns ?? "auto"}, timeout=${timeoutMinutes2}m [soft-deadline=${(reviewTimeoutMs / 1e3).toFixed(0)}s], extraInstructions=${!!extraInstructions})`
     );
     let reviewOut = await runReviewWorkflow({
       source,
@@ -60337,9 +60354,18 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
     "Inspect the repository with read-only tools as needed before answering."
   ].join(`
 
-`) : inputs.prompt.trim() || "Analyze the repository and summarize the current changes.", effectiveAgentMaxTurns = inputs.maxTurns ?? DEFAULT_ACTION_AGENT_MAX_TURNS;
+`) : inputs.prompt.trim() || "Analyze the repository and summarize the current changes.", effectiveAgentMaxTurns = inputs.maxTurns ?? DEFAULT_ACTION_AGENT_MAX_TURNS, timeoutMinutes = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES, agentTimeoutMs = options.reviewTimeoutMs !== void 0 ? Math.max(1, Math.floor(options.reviewTimeoutMs)) : computeSoftReviewTimeoutMs(timeoutMinutes), agentTimeoutController = new AbortController(), agentTimeoutTimer = setTimeout(() => {
+    let deadlineSec = Math.max(1, Math.round(agentTimeoutMs / 1e3));
+    logProgress(
+      `${detected.mode} mode reached soft timeout (${deadlineSec}s) \u2014 aborting active run cleanly`
+    ), agentTimeoutController.abort(
+      new Error(`Action ${detected.mode} mode reached soft timeout (${deadlineSec}s)`)
+    );
+  }, agentTimeoutMs);
+  agentTimeoutTimer.unref?.();
+  let combinedAgentSignal = options.abortSignal ? AbortSignal.any([options.abortSignal, agentTimeoutController.signal]) : agentTimeoutController.signal;
   logProgress(
-    `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, writeMode=${!!gate.writeAuthorization})`
+    `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, timeout=${timeoutMinutes}m [soft-deadline=${(agentTimeoutMs / 1e3).toFixed(0)}s], writeMode=${!!gate.writeAuthorization})`
   );
   try {
     let agentOut = await runAgentWorkflow({
@@ -60355,7 +60381,7 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
       modelId: inputs.model,
       effort: inputs.effort,
       strictZdr: inputs.strictZdr,
-      abortSignal: options.abortSignal
+      abortSignal: combinedAgentSignal
     });
     logProgress(
       `${detected.mode} mode completed (turns=${agentOut.turnsCount ?? 0}, toolCalls=${agentOut.toolCallsCount ?? 0})`
@@ -60420,6 +60446,8 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
 \u274C Run failed: ${safeErr}`
     }).catch(() => {
     }), new Error(safeErr);
+  } finally {
+    clearTimeout(agentTimeoutTimer);
   }
 }
 

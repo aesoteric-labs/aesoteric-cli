@@ -204,21 +204,23 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
     assert.equal(DEFAULT_EFFORT, "high");
     assert.equal(DEFAULT_FINDER_EFFORT, "high");
     assert.equal(DEFAULT_VERIFIER_EFFORT, "high");
-    assert.equal(DEFAULT_MAX_TURNS_FINDER, 7);
-    assert.deepEqual(DEFAULT_MAX_TURNS_FINDER_BY_LEVEL, { quick: 5, standard: 7, deep: 9 });
-    assert.equal(resolveFinderMaxTurns("quick"), 5);
-    assert.equal(resolveFinderMaxTurns("standard"), 7);
-    assert.equal(resolveFinderMaxTurns("deep"), 9);
+    assert.equal(DEFAULT_MAX_TURNS_FINDER, 20);
+    assert.deepEqual(DEFAULT_MAX_TURNS_FINDER_BY_LEVEL, { quick: 12, standard: 20, deep: 30 });
+    assert.equal(resolveFinderMaxTurns("quick"), 12);
+    assert.equal(resolveFinderMaxTurns("standard"), 20);
+    assert.equal(resolveFinderMaxTurns("deep"), 30);
+    assert.equal(resolveFinderMaxTurns("ultra"), 30);
     assert.equal(resolveFinderMaxTurns("deep", 16), 16);
-    assert.equal(DEFAULT_MAX_TURNS_VERIFIER, 3);
-    assert.equal(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, 4);
-    assert.equal(DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, 2);
+    assert.equal(DEFAULT_MAX_TURNS_VERIFIER, 12);
+    assert.equal(DEFAULT_SOFT_WRAP_UP_AFTER_TURNS, 12);
+    assert.equal(DEFAULT_VERIFIER_SOFT_WRAP_UP_AFTER_TURNS, 6);
+    assert.equal(DEFAULT_SUBMIT_ONLY_MAX_TOKENS, 32_768);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE, 4);
     assert.equal(DEFAULT_MAX_TURNS_TRIAGE_INLINE, 2);
     assert.equal(DEFAULT_MAX_TOTAL_FINDERS, 5);
     assert.equal(SMALL_DIFF_MAX_FILES, 2);
     assert.equal(SMALL_DIFF_MAX_LINES, 150);
-    assert.equal(SMALL_DIFF_MAX_TOTAL_FINDERS, 2);
+    assert.equal(SMALL_DIFF_MAX_TOTAL_FINDERS, DEFAULT_MAX_TOTAL_FINDERS);
     assert.equal(DEFAULT_FINDER_CONCURRENCY, 3);
     assert.equal(DEFAULT_VERIFIER_CONCURRENCY, 4);
     assert.equal(DEFAULT_PER_TURN_TIMEOUT_MS, 1_200_000);
@@ -395,7 +397,7 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
     assert.match(tbPrompt, /call `submit_verification` immediately/i);
   });
 
-  it("selects 1 lens for quick, 3 for standard, and 4 (adding architecture-contracts) for deep", () => {
+  it("selects 1 lens for explicit quick, 3 for standard, and 4 (adding architecture-contracts) for deep/ultra", () => {
     assert.deepEqual(
       selectFinderLenses("quick").map((l) => l.id),
       [QUICK_UNIFIED_LENS.id],
@@ -409,14 +411,18 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
       ["correctness-scope", "ops-tests", "security_auditor", ARCHITECTURE_CONTRACTS_LENS.id],
     );
     assert.deepEqual(
+      selectFinderLenses("ultra").map((l) => l.id),
+      ["correctness-scope", "ops-tests", "security_auditor", ARCHITECTURE_CONTRACTS_LENS.id],
+    );
+    assert.deepEqual(
       FINDER_LENSES.map((l) => l.id),
       ["correctness-scope", "ops-tests", "security_auditor"],
     );
   });
 
-  it("auto-classifies quick, standard, and deep review levels accurately", () => {
-    // Quick: <= 40 non-lockfile lines + no high-risk paths (even with huge lockfile diff)
-    const quickRes = classifyReviewLevel(
+  it("auto-classifies between standard and deep (reserving quick for explicit opt-in) and aliases ultra to deep", () => {
+    // Small low-risk diff (<= 40 non-lockfile lines): stays at full multi-lens "standard" (NEVER auto-downgrades to 1-lens quick!)
+    const smallAutoRes = classifyReviewLevel(
       {
         changedFileStats: [
           { path: "src/utils/format.ts", added: 15, deleted: 5, binary: false, filtered: false, riskTier: 2 },
@@ -434,7 +440,7 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
       },
       "auto",
     );
-    assert.equal(quickRes.level, "quick");
+    assert.equal(smallAutoRes.level, "standard");
 
     // Standard: 41..399 non-lockfile lines + no high-risk paths
     const stdRes = classifyReviewLevel(
@@ -480,9 +486,12 @@ describe("Lifted defaults, review levels, Triage schema & Daybreak Layer 1 schem
       assert.equal(deepRisky.level, "deep", `Expected ${riskyPath} to trigger deep level`);
     }
 
-    // Explicit override beats auto
+    // Explicit overrides beat auto (including explicit quick opt-in and ultra -> deep alias)
     assert.equal(classifyReviewLevel({ changedFileStats: [], nonLockfileChangedLines: 500 }, "quick").level, "quick");
     assert.equal(classifyReviewLevel({ changedFileStats: [], nonLockfileChangedLines: 5 }, "standard").level, "standard");
+    const ultraOverride = classifyReviewLevel({ changedFileStats: [], nonLockfileChangedLines: 5 }, "ultra");
+    assert.equal(ultraOverride.level, "deep");
+    assert.match(ultraOverride.reason, /ultra -> deep/);
   });
 
   it("validates SubmitFindingsParams, SubmitVerificationParams, and programmatic security attack_path rules", () => {
@@ -1494,9 +1503,9 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
           return;
         }
 
-        // Deterministic quick fallback lens runs cleanly
-        assert.match(briefText, /Unified Quick Reviewer/);
-        writeSseToolCallResponse(res, "call_fallback_finder", "submit_findings", { findings: [] });
+        // Deterministic standard fallback lenses (3 lenses) run cleanly without downgrading small diffs to 1-lens quick
+        assert.match(briefText, /Your Role: Lens [123]/);
+        writeSseToolCallResponse(res, `call_fallback_finder_${Date.now()}`, "submit_findings", { findings: [] });
       });
     });
 
@@ -1518,7 +1527,8 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
 
       assert.equal(result.verdict, "approve");
       assert.equal(result.telemetry.triageStatus, "fallback");
-      assert.equal(result.telemetry.reviewLevel, "quick");
+      assert.equal(result.telemetry.reviewLevel, "standard");
+      assert.equal(result.telemetry.finderRunsCount, 3);
       assert.equal(result.telemetry.incompleteAgents.length, 0);
     } finally {
       server.close();
@@ -2417,12 +2427,14 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
         level: "quick",
         maxTurnsFinder: 6,
+        softWrapUpAfterTurns: 4,
+        verifierSoftWrapUpAfterTurns: 2,
         enableTriage: false,
         staggerMs: 0,
       });
 
       assert.equal(finderTurn, 6, "Finder must complete 5 investigation turns + 1 submit turn without being blocked");
-      assert.equal(verifierTurn, 3, "Verifier must complete 2 exploration turns + 1 submit turn within DEFAULT_MAX_TURNS_VERIFIER=3");
+      assert.equal(verifierTurn, 3, "Verifier must complete 2 exploration turns + 1 submit turn within DEFAULT_MAX_TURNS_VERIFIER");
       assert.equal(result.findings.length, 1);
       assert.equal(result.telemetry.incompleteAgents.length, 0);
 
@@ -2637,12 +2649,13 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
     }
   });
 
-  it("enforces small-diff specialist cap (<= 2 Finders, rollouts=1) on 1-file high-risk workflow PRs while preserving security coverage", async () => {
+  it("preserves full multi-lens and dual-rollout security depth on small high-risk PRs and aliases level=ultra to deep", async () => {
     assert.equal(isSmallDiffPr({ changedFiles: [".github/workflows/ci.yml"], nonLockfileChangedLines: 106 }), true);
     assert.equal(isSmallDiffPr({ changedFiles: ["a.ts", "b.ts"], nonLockfileChangedLines: 150 }), true);
     assert.equal(isSmallDiffPr({ changedFiles: ["a.ts", "b.ts"], nonLockfileChangedLines: 151 }), false);
     assert.equal(isSmallDiffPr({ changedFiles: ["a.ts", "b.ts", "c.ts"], nonLockfileChangedLines: 30 }), false);
 
+    // Passing deprecated smallDiff: true must NOT cut specialists or disable dual-rollout security!
     const smallHighRiskExpanded = expandTriageSpecialistsToFinders(
       {
         review_level: "deep",
@@ -2659,14 +2672,33 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
     );
     assert.deepEqual(
       smallHighRiskExpanded.runs.map((r) => r.lens),
-      ["workflow-wiring", "ci-security"],
-      "Small high-risk PR must cap at <= 2 Finders with rollouts=1 while preserving the primary security specialist",
+      ["workflow-wiring", "ops-resilience", "ci-security#r1", "ci-security#r2", "arch-contracts"],
+      "Small high-risk PR must preserve all specialists AND dual-rollout security coverage (up to DEFAULT_MAX_TOTAL_FINDERS=5)",
+    );
+
+    // requestedLevel: "ultra" normalizes to effectiveLevel: "deep" and preserves dual-rollout security
+    const ultraExpanded = expandTriageSpecialistsToFinders(
+      {
+        review_level: "standard",
+        is_high_risk: false,
+        rationale: "Standard PR upgraded via ultra",
+        specialists: [
+          { id: "core", label: "Core", focus_files: ["a.ts"], focus_prompt: "Core", is_security: false, rollouts: 1 },
+          { id: "sec", label: "Security", focus_files: ["a.ts"], focus_prompt: "Security", is_security: true, rollouts: 2 },
+        ],
+      },
+      { requestedLevel: "ultra", allowMultiRollout: true },
+    );
+    assert.equal(ultraExpanded.effectiveLevel, "deep");
+    assert.deepEqual(
+      ultraExpanded.runs.map((r) => r.lens),
+      ["core", "sec#r1", "sec#r2"],
     );
 
     const smallFallbackLenses = selectFinderLenses("deep", { smallDiff: true });
     assert.deepEqual(
       smallFallbackLenses.map((l) => l.id),
-      ["correctness-scope", "security_auditor"],
+      ["correctness-scope", "ops-tests", "security_auditor", ARCHITECTURE_CONTRACTS_LENS.id],
     );
 
     const smallTriagePrompt = buildTriagePrompt(
@@ -2675,8 +2707,8 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       { level: "deep", reason: "auto: high-risk path(s) touched (.github/workflows/review.yml)" },
       { diffInlined: true },
     );
-    assert.match(smallTriagePrompt, /Small-Diff Specialist Budget/);
-    assert.match(smallTriagePrompt, /at most 2 specialist\(s\)/);
+    assert.doesNotMatch(smallTriagePrompt, /Small-Diff Specialist Budget/);
+    assert.match(smallTriagePrompt, /never downgrade small diffs/i);
 
     const repo = createTempGitRepo((dir) => {
       fs.mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });
@@ -2735,11 +2767,13 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         headSha: repo.headSha,
         prTitle: "Update workflow",
         prBody: "Small 1-file workflow update",
+        level: "ultra",
         apiKey: "test-key",
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
       });
-      assert.equal(result.telemetry.finderRunsCount, 2, "1-file high-risk PR must never spawn > 2 Finder runs");
-      assert.deepEqual(launchedFinders.sort(), ["wf-sec", "wf-wiring"]);
+      assert.equal(result.telemetry.reviewLevel, "deep");
+      assert.equal(result.telemetry.finderRunsCount, 4, "1-file high-risk PR must launch full specialists + dual-rollout security (4 runs)");
+      assert.deepEqual(launchedFinders.sort(), ["wf-ops", "wf-sec", "wf-sec", "wf-wiring"]);
     } finally {
       server.close();
       repo.cleanup();
@@ -3430,7 +3464,10 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
           return;
         }
 
-        if (brief.includes("Lens 3 — Daybreak Attack-Path Security Auditor")) {
+        if (
+          brief.includes("Lens 2 — Tests, Rollout") ||
+          brief.includes("Lens 3 — Daybreak Attack-Path Security Auditor")
+        ) {
           batch2Requests += 1;
           writeSseToolCallResponse(res, "call_b2_unexpected", "submit_findings", { findings: [] });
           return;
@@ -3462,7 +3499,7 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         baseSha: repo.baseSha,
         headSha: repo.headSha,
         prTitle: "Multi-batch Stage 1 wrap-up skip test",
-        prBody: "Small 1-file diff -> 2 lenses (correctness-scope, security_auditor) with finderConcurrency=1",
+        prBody: "Standard 3-lens diff with finderConcurrency=1",
         apiKey: "test-key",
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
         level: "standard",
@@ -3482,8 +3519,9 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
       assert.equal(verifierRan, true, "Stage 2 Verifier must still verify Batch 1 candidates");
       assert.equal(result.findings.length, 1);
       assert.ok(
-        result.telemetry.incompleteAgents.includes("Finder (security_auditor)"),
-        `Expected skipped Batch 2 Finder in incompleteAgents, got: ${result.telemetry.incompleteAgents.join(", ")}`,
+        result.telemetry.incompleteAgents.includes("Finder (ops-tests)") &&
+          result.telemetry.incompleteAgents.includes("Finder (security_auditor)"),
+        `Expected skipped Batch 2+ Finders in incompleteAgents, got: ${result.telemetry.incompleteAgents.join(", ")}`,
       );
       assert.match(result.summary, /Partial Review/, "Skipping unstarted Batch 2 must preserve fail-closed Partial Review warning");
       const skippedStats = result.telemetry.agents.find((a) => a.name === "Finder (security_auditor)");
@@ -4108,10 +4146,10 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
     }
   });
 
-  it("rebalances Stage 1 wrap-up to 40% and hard-aborts straggler Finders at 65% via per-Finder AbortController, advancing completed Finders' candidates immediately to Stage 2", async () => {
-    assert.equal(STAGE1_WRAP_UP_BUDGET_FRACTION, 0.4);
-    assert.equal(STAGE1_HARD_CUTOFF_BUDGET_FRACTION, 0.65);
-    assert.equal(STAGE2_WRAP_UP_BUDGET_FRACTION, 0.75);
+  it("rebalances Stage 1 wrap-up to 65% and hard-aborts straggler Finders at 80% via per-Finder AbortController, advancing completed Finders' candidates immediately to Stage 2", async () => {
+    assert.equal(STAGE1_WRAP_UP_BUDGET_FRACTION, 0.65);
+    assert.equal(STAGE1_HARD_CUTOFF_BUDGET_FRACTION, 0.8);
+    assert.equal(STAGE2_WRAP_UP_BUDGET_FRACTION, 0.85);
 
     const repo = createTempGitRepo((dir) => {
       fs.writeFileSync(path.join(dir, "app.py"), "def calc(x):\n    return x + 1\n");
@@ -4161,6 +4199,12 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
               }),
             ],
           });
+          return;
+        }
+
+        // Finder 2 (ops-tests): completes cleanly with 0 candidates
+        if (brief.includes("Lens 2 — Tests, Rollout")) {
+          writeSseToolCallResponse(res, "call_fast_ops_finder", "submit_findings", { findings: [] });
           return;
         }
 
@@ -4239,14 +4283,14 @@ describe("End-to-end wire payload verification, Triage + Multi-Rollout + Paralle
         repoPath: repo.dir,
         baseSha: repo.baseSha,
         headSha: repo.headSha,
-        prTitle: "Stage 1 40% wrap-up + 65% hard straggler cutoff test",
-        prBody: "Small 1-file diff -> 2 parallel Finders where 1 completes and 1 hangs in submit-only turn",
+        prTitle: "Stage 1 65% wrap-up + 80% hard straggler cutoff test",
+        prBody: "Standard 3 parallel Finders where 2 complete and 1 hangs in submit-only turn",
         apiKey: "test-key",
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
         level: "standard",
         enableTriage: false,
         effort: "medium",
-        finderConcurrency: 2,
+        finderConcurrency: 3,
         staggerMs: 0,
         reviewTimeoutMs: 3000,
         onLog: (line) => {

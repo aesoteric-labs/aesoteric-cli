@@ -138,11 +138,12 @@ function parseEffort(val: string | undefined, fallback: ReasoningEffort): Reason
 
 function parseLevel(val: string | undefined): ReviewLevelSetting {
   if (!val) return "auto";
-  const allowed: ReviewLevelSetting[] = ["auto", "quick", "standard", "deep"];
-  if (!allowed.includes(val as ReviewLevelSetting)) {
-    throw new Error(`Invalid review level: ${val} (expected auto|quick|standard|deep)`);
+  const normalized = val.trim().toLowerCase();
+  const allowed: ReviewLevelSetting[] = ["auto", "quick", "standard", "deep", "ultra"];
+  if (!allowed.includes(normalized as ReviewLevelSetting)) {
+    throw new Error(`Invalid review level: ${val} (expected auto|quick|standard|deep|ultra)`);
   }
-  return val as ReviewLevelSetting;
+  return normalized as ReviewLevelSetting;
 }
 
 function parseFailOn(val: string | undefined): FindingSeverity | undefined {
@@ -219,7 +220,7 @@ function reviewUsage(): string {
     "  --instructions <text>        Alias for --prompt (extra trusted operator review instructions)",
     `  --model <id>                 Model ID (default: ${DEFAULT_AESOTERIC_MODEL})`,
     `  --base-url <url>             API base URL (default: ${DEFAULT_AESOTERIC_BASE_URL})`,
-    "  --level <mode>               auto|quick|standard|deep (default: auto)",
+    "  --level <mode>               auto|quick|standard|deep|ultra (default: auto; ultra aliases deep)",
     `  --effort <lvl>               Unified effort: none|low|medium|high|xhigh|max (default: ${DEFAULT_EFFORT})`,
     "  --finder-effort <lvl>        Override Finder effort",
     "  --verifier-effort <lvl>      Override Verifier effort",

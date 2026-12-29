@@ -23,9 +23,27 @@ export type DiffSide = "RIGHT" | "LEFT";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
-export type ReviewLevelSetting = "auto" | "quick" | "standard" | "deep";
+export type ReviewLevelSetting = "auto" | "quick" | "standard" | "deep" | "ultra";
 
 export type ResolvedReviewLevel = "quick" | "standard" | "deep";
+
+export const REVIEW_LEVEL_SETTINGS: readonly ReviewLevelSetting[] = [
+  "auto",
+  "quick",
+  "standard",
+  "deep",
+  "ultra",
+];
+
+export function isReviewLevelSetting(value: string): value is ReviewLevelSetting {
+  return (REVIEW_LEVEL_SETTINGS as readonly string[]).includes(value);
+}
+
+export function normalizeReviewLevelSetting(
+  level: ReviewLevelSetting,
+): "auto" | ResolvedReviewLevel {
+  return level === "ultra" ? "deep" : level;
+}
 
 export type StaticFinderLensId =
   | "correctness-scope"

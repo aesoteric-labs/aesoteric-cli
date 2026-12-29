@@ -18,7 +18,7 @@ inputs:
     required: false
     default: "auto"
   prompt:
-    description: "Task prompt for agent mode (or extra review instructions)."
+    description: "Extra trusted review instructions in review mode (under mode: auto on pull_request, prompt stays in review mode unless json_schema is also set), or task prompt in agent mode."
     required: false
     default: ""
   json_schema:
@@ -46,7 +46,7 @@ inputs:
     required: false
     default: "high"
   level:
-    description: "Review depth level: auto | quick | standard | deep"
+    description: "Review depth level: auto | quick | standard | deep | ultra (ultra aliases full-depth deep; quick is explicit opt-in only)"
     required: false
     default: "auto"
   fail_on:
@@ -98,13 +98,13 @@ inputs:
     required: false
     default: ""
   max_turns:
-    description: "Optional maximum LLM turns override. Defaults to per-level Finder caps in review mode (quick: 5, standard: 7, deep: 9) and 40 in agent/tag mode."
+    description: "Optional maximum LLM turns override. Defaults to full-depth per-level Finder caps in review mode (quick: 12, standard: 20, deep/ultra: 30; Verifier: 12) and 40 in agent/tag mode."
     required: false
     default: ""
   timeout_minutes:
-    description: "Soft job timeout in minutes (1..120, default: 15). Triggers graceful wrap-up 90 seconds early so partial findings, reports, and PR comments complete before GitHub cancels the job."
+    description: "Soft job timeout in minutes (1..120, default: 30). Triggers graceful wrap-up 90 seconds early so partial findings, reports, and PR comments complete before GitHub cancels the job."
     required: false
-    default: "15"
+    default: "30"
   sarif_path:
     description: "Optional file path to write SARIF 2.1.0 report in review mode."
     required: false

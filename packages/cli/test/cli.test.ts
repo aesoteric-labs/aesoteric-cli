@@ -239,6 +239,8 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
           repo.headSha,
           "--prompt",
           "Focus on arithmetic precision",
+          "--level",
+          "ultra",
           "--prompt-only",
         ],
         { io: { stdout: (s) => (promptOut += s), stderr: () => {} } },
@@ -249,6 +251,14 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       assert.match(promptOut, /Focus on arithmetic precision/);
       assert.match(promptOut, /=== SHARED USER SNAPSHOT ===/);
       assert.match(promptOut, /src\/calc\.ts/);
+
+      let badLevelErr = "";
+      const badLevelCode = await runCli(
+        ["review", "--repo", repo.repoPath, "--base", repo.baseSha, "--head", repo.headSha, "--level", "bogus"],
+        { io: { stdout: () => {}, stderr: (s) => (badLevelErr += s) } },
+      );
+      assert.equal(badLevelCode, EXIT_ERROR);
+      assert.match(badLevelErr, /expected auto\|quick\|standard\|deep\|ultra/);
 
       fs.writeFileSync(path.join(repo.repoPath, ".env"), "KEY=val\n", "utf8");
       git(repo.repoPath, ["add", ".env"]);
