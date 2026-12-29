@@ -1,10 +1,12 @@
 import { build } from "esbuild";
+import fs from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(__dirname, "..");
+const outfile = path.join(pkgDir, "dist", "bin.js");
 
 const nodeExternals = [
   ...new Set([
@@ -43,8 +45,9 @@ const preserveEarendilInitPlugin = {
 };
 
 await build({
+  absWorkingDir: pkgDir,
   entryPoints: [path.join(pkgDir, "src", "bin.ts")],
-  outfile: path.join(pkgDir, "dist", "bin.js"),
+  outfile,
   bundle: true,
   platform: "node",
   target: "node24",
@@ -60,5 +63,7 @@ await build({
     ].join("\n"),
   },
 });
+
+fs.chmodSync(outfile, 0o644);
 
 console.log("[action] Bundled self-contained dist/bin.js");

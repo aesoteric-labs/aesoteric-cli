@@ -11,6 +11,16 @@ Open-source multi-agent code review, automation, and Daybreak security engine (`
 | [`@aesoteric/action`](./packages/action) | Self-contained `node24` GitHub Action (`aesoteric-action@v1`): PR code review (inline + sticky comments, SARIF, `fail_on`), structured `agent` automation, and interactive `@aesoteric` `tag` mode. |
 | [`@aesoteric/integrations`](./packages/integrations) | Thin skills/rules for Pi, Claude Code, OpenCode, and Cursor invoking `aesoteric review --agent`. |
 
+## Pricing & API Key Setup
+
+`aesoteric-cli` and `aesoteric-action@v1` are open-source (MIT) and connect directly to `https://api.aesoteric.ai/v1` using raw API token pricing on `DeepSeek-V4.1-Flash-1214-aeso`:
+
+- **Raw token pricing:** `$0.32` input / `$0.008` cached input / `$1.31` output per 1M tokens (typically `~$0.10–$0.25 / review` thanks to cross-agent KV prefix caching).
+- **Staking & privacy:** Eligible for `$AIKEK` staking-allowance compute credits and cash balances, with **strict Zero Data Retention (ZDR)**.
+- **Get an API key:** [`https://app.aesoteric.ai/keys`](https://app.aesoteric.ai/keys)
+
+> Prefer zero-YAML managed GitHub PR reviews? **Aesoteric Managed Cloud Code Review** (Coming Soon — flat `$0.75` Standard / `$3.00` Ultra cash per review, zero YAML): [`https://aesoteric.ai/code-review`](https://aesoteric.ai/code-review).
+
 ## Quick Start
 
 ```bash
@@ -29,6 +39,9 @@ aesoteric review --uncommitted
 
 # Review current branch vs main with NDJSON output for coding agents
 aesoteric review --base main --agent
+
+# Full-depth review (--level auto|quick|standard|deep|ultra; ultra aliases deep)
+aesoteric review --base main --level ultra
 
 # Emit deterministic SARIF 2.1.0 and fail CI on high/critical findings (exit code 2)
 aesoteric review --base main --sarif --out-sarif review.sarif.json --fail-on high

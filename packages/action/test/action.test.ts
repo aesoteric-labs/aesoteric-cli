@@ -157,7 +157,8 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
     assert.match(yml, /write_mode:[\s\S]*?default:\s*"false"/);
     assert.match(yml, /allow_fork_prs:[\s\S]*?default:\s*"false"/);
     assert.match(yml, /restrict_untrusted_prs:[\s\S]*?default:\s*"true"/);
-    assert.match(yml, /timeout_minutes:[\s\S]*?default:\s*"15"/);
+    assert.match(yml, /timeout_minutes:[\s\S]*?default:\s*"30"/);
+    assert.match(yml, /level:[\s\S]*?auto \| quick \| standard \| deep \| ultra/);
     assert.match(yml, /max_turns:[\s\S]*?default:\s*""/);
 
     // Ensure zero hardcoded secrets across action.yml and src/
@@ -182,12 +183,16 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
     assert.equal(parsed.timeoutMinutes, DEFAULT_ACTION_TIMEOUT_MINUTES);
 
     const parsedExplicit = parseActionInputsFromEnv({
+      INPUT_LEVEL: "ultra",
       INPUT_MAX_TURNS: "16",
       INPUT_TIMEOUT_MINUTES: "25",
     });
+    assert.equal(parsedExplicit.level, "ultra");
     assert.equal(parsedExplicit.maxTurns, 16);
     assert.equal(parsedExplicit.timeoutMinutes, 25);
 
+    assert.equal(DEFAULT_ACTION_TIMEOUT_MINUTES, 30);
+    assert.equal(computeSoftReviewTimeoutMs(30), 1_710_000);
     assert.equal(computeSoftReviewTimeoutMs(15), 810_000);
     assert.equal(computeSoftReviewTimeoutMs(1), 60_000);
     assert.equal(computeSoftReviewTimeoutMs(2), 60_000);
@@ -223,7 +228,33 @@ describe("@aesoteric/action — action.yml Schema, Mode Detector & Security Gate
     };
 
     assert.equal(detectActionMode(baseCtx, baseInputs()).mode, "review");
-    assert.equal(detectActionMode(baseCtx, baseInputs({ prompt: "Summarize diff" })).mode, "agent");
+    assert.equal(
+      detectActionMode(baseCtx, baseInputs({ prompt: "Focus on billing and auth invariants" })).mode,
+      "review",
+      "Under mode:auto on pull_request, prompt must stay in review mode as extraInstructions unless json_schema is set",
+    );
+    assert.equal(
+      detectActionMode(
+        baseCtx,
+        baseInputs({
+          prompt: "Summarize diff",
+          jsonSchema: { type: "object", properties: { risk: { type: "string" } } },
+        }),
+      ).mode,
+      "agent",
+    );
+    assert.equal(
+      detectActionMode(baseCtx, baseInputs({ mode: "agent", prompt: "Summarize diff" })).mode,
+      "agent",
+    );
+    assert.equal(
+      detectActionMode(
+        { ...baseCtx, eventName: "workflow_dispatch", eventPayload: {} },
+        baseInputs({ jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } } }),
+      ).mode,
+      "agent",
+      "workflow_dispatch with jsonSchema (even without prompt) must auto-detect agent mode",
+    );
 
     const mentionCtx: ActionRuntimeContext = {
       ...baseCtx,
@@ -409,7 +440,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
               id: "call_triage",
               name: "submit_triage",
               args: {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Small arithmetic change.",
                 specialists: [
@@ -418,7 +449,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
                     label: "Correctness",
                     focus_files: ["src/calc.ts"],
                     focus_prompt: "Check src/calc.ts arithmetic.",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -1084,7 +1115,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
               id: "call_triage_101",
               name: "submit_triage",
               args: {
-                review_level: "quick",
+                review_level: "standard",
                 is_high_risk: false,
                 rationale: "Single math file change",
                 specialists: [
@@ -1093,7 +1124,7 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
                     label: "Math Correctness",
                     focus_files: ["src/calc.ts"],
                     focus_prompt: "Check add()",
-                    is_security: false,
+                    is_security: true,
                     rollouts: 1,
                   },
                 ],
@@ -1296,6 +1327,78 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
       assert.equal(postedBodies.length, 1, "Sticky PR comment must still be posted after graceful soft-timeout");
       assert.match(postedBodies[0], /Partial Review \(graceful timeout/);
       assert.ok(timeoutLogs.some((l) => l.includes("graceful soft-timeout")));
+
+      // Part 3: mode:auto + prompt (no jsonSchema) on pull_request stays in review mode, wires extraInstructions,
+      // and logs a clear warning if write_mode=true is set on read-only review!
+      capturedLlm.length = 0;
+      hangSecondVerifier = false;
+      const autoPromptLogs: string[] = [];
+      const resAutoPrompt = await runAesotericAction({
+        ctx: prCtx,
+        inputs: baseInputs({
+          mode: "auto",
+          prompt: "Auto-mode extra instructions on PR",
+          writeMode: true,
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          level: "ultra",
+          postComment: false,
+        }),
+        githubFetch,
+        onLog: (line) => autoPromptLogs.push(line),
+      });
+      assert.equal(resAutoPrompt.mode, "review");
+      assert.equal(resAutoPrompt.findings.length, 1);
+      assert.match(String(capturedLlm[0]?.messages[0]?.content ?? ""), /Auto-mode extra instructions on PR/);
+      assert.ok(
+        autoPromptLogs.some((l) => l.includes("WARNING: write_mode=true is ignored in read-only review mode")),
+        `Expected write_mode warning in review logs, got:\n${autoPromptLogs.join("\n")}`,
+      );
+
+      // Part 4: agent mode also honors timeout_minutes soft-timeout abort cleanly
+      let agentTimeoutServer: http.Server | undefined;
+      const agentOpenRes = new Set<http.ServerResponse>();
+      try {
+        agentTimeoutServer = http.createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+            res.write(": keep-alive\n\n");
+            agentOpenRes.add(res);
+            req.on("close", () => {
+              agentOpenRes.delete(res);
+              if (!res.writableEnded) res.end();
+            });
+          });
+        });
+        await new Promise<void>((r) => agentTimeoutServer!.listen(0, "127.0.0.1", r));
+        const hangPort = (agentTimeoutServer.address() as { port: number }).port;
+        const agentTimeoutLogs: string[] = [];
+        await assert.rejects(
+          () =>
+            runAesotericAction({
+              ctx: { ...prCtx, eventName: "workflow_dispatch", eventPayload: {} },
+              inputs: baseInputs({
+                mode: "agent",
+                prompt: "Hang until soft timeout",
+                baseUrl: `http://127.0.0.1:${hangPort}/v1`,
+                postComment: false,
+                timeoutMinutes: 1,
+              }),
+              onLog: (line) => agentTimeoutLogs.push(line),
+              reviewTimeoutMs: 250,
+            }),
+          /soft timeout|abort/i,
+        );
+        assert.ok(
+          agentTimeoutLogs.some((l) => l.includes("agent mode reached soft timeout")),
+          `Expected agent soft-timeout log, got:\n${agentTimeoutLogs.join("\n")}`,
+        );
+      } finally {
+        for (const r of agentOpenRes) {
+          if (!r.writableEnded) r.end();
+        }
+        agentTimeoutServer?.close();
+      }
     } finally {
       for (const r of openResponses) {
         if (!r.writableEnded) r.end();

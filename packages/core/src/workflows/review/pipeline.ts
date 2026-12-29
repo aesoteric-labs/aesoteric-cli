@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { GitHubContextProvider, IncrementalReviewContext, LegacySeverityCounts, PipelineFinding, ReviewTelemetry, SeverityCounts, Finding as CanonicalFinding } from "../../core/schema/types.js";
-import { countCanonicalSeverities, pipelineFindingToCanonical } from "../../core/schema/types.js";
+import { countCanonicalSeverities, normalizeReviewLevelSetting, pipelineFindingToCanonical } from "../../core/schema/types.js";
 
 export interface ReviewProgressEvent {
   elapsedMs: number;
@@ -33,7 +33,7 @@ export interface ReviewRequest {
   maxTurnsFinder?: number;
   maxTurnsVerifier?: number;
   maxTokensPerTurn?: number;
-  /** Optional max output tokens cap for submit-only turns (default 8192; applied without changing thinkingLevel). */
+  /** Optional max output tokens cap for submit-only turns (default 32768; applied without changing thinkingLevel). */
   submitOnlyMaxTokens?: number;
   temperature?: number;
   topP?: number;
@@ -113,6 +113,8 @@ import {
   readConversationTurnMetrics,
   readConversationUsage,
   resolveFinderMaxTurns,
+  resolveFinderSoftWrapUpAfterTurns,
+  resolveVerifierSoftWrapUpAfterTurns,
   summarizeUsageState,
   withEphemeralHarness,
 } from "../../core/runtime/models.js";
@@ -145,13 +147,20 @@ import type {
 export const DEFAULT_MAX_TURNS_TRIAGE = 4;
 export const DEFAULT_MAX_TURNS_TRIAGE_INLINE = 2;
 export const DEFAULT_MAX_TOTAL_FINDERS = 5;
+/** @deprecated Retained for API backwards compatibility only; small diffs are no longer downgraded or capped. */
 export const SMALL_DIFF_MAX_FILES = 2;
+/** @deprecated Retained for API backwards compatibility only; small diffs are no longer downgraded or capped. */
 export const SMALL_DIFF_MAX_LINES = 150;
-export const SMALL_DIFF_MAX_TOTAL_FINDERS = 2;
-export const STAGE1_WRAP_UP_BUDGET_FRACTION = 0.4;
-export const STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.65;
-export const STAGE2_WRAP_UP_BUDGET_FRACTION = 0.75;
+/** @deprecated Retained for API backwards compatibility only; small diffs are no longer downgraded or capped. */
+export const SMALL_DIFF_MAX_TOTAL_FINDERS = DEFAULT_MAX_TOTAL_FINDERS;
+export const STAGE1_WRAP_UP_BUDGET_FRACTION = 0.65;
+export const STAGE1_HARD_CUTOFF_BUDGET_FRACTION = 0.8;
+export const STAGE2_WRAP_UP_BUDGET_FRACTION = 0.65;
 
+/**
+ * @deprecated Retained for API backwards compatibility only. The review pipeline no longer
+ * downgrades small diffs to fewer lenses or disables multi-rollout security coverage.
+ */
 export function isSmallDiffPr(
   snapshot: Pick<PrSnapshot, "changedFiles" | "nonLockfileChangedLines">,
 ): boolean {
@@ -301,15 +310,20 @@ export const ARCHITECTURE_CONTRACTS_LENS: FinderLensSpec = {
 };
 
 /**
- * Classifies the effective review level (`quick` | `standard` | `deep`) from PR size and touched paths
- * when `requestedLevel === "auto"`, or honors an explicit override.
+ * Classifies the effective review level (`standard` | `deep`) from PR size and touched paths
+ * when `requestedLevel === "auto"`, or honors an explicit override (`quick` is explicit opt-in
+ * only; `ultra` aliases full-depth `deep`).
  */
 export function classifyReviewLevel(
   snapshot: Pick<PrSnapshot, "changedFileStats" | "nonLockfileChangedLines">,
   requestedLevel: ReviewLevelSetting = "auto",
 ): { level: ResolvedReviewLevel; reason: string } {
   if (requestedLevel !== "auto") {
-    return { level: requestedLevel, reason: "explicit override" };
+    const normalized = normalizeReviewLevelSetting(requestedLevel) as ResolvedReviewLevel;
+    return {
+      level: normalized,
+      reason: requestedLevel === "ultra" ? "explicit override (ultra -> deep)" : "explicit override",
+    };
   }
 
   const nonLockfileFiles = snapshot.changedFileStats.filter((s) => !s.filtered);
@@ -334,13 +348,6 @@ export function classifyReviewLevel(
     };
   }
 
-  if (lines <= 40) {
-    return {
-      level: "quick",
-      reason: `auto: ${lines} non-lockfile changed lines (<= 40) with no high-risk paths`,
-    };
-  }
-
   return {
     level: "standard",
     reason: `auto: ${lines} non-lockfile changed lines`,
@@ -348,17 +355,14 @@ export function classifyReviewLevel(
 }
 
 export function selectFinderLenses(
-  level: ResolvedReviewLevel,
-  options?: { smallDiff?: boolean },
+  level: ResolvedReviewLevel | "ultra",
+  _options?: { smallDiff?: boolean },
 ): FinderLensSpec[] {
-  if (level === "quick") {
+  const normalized: ResolvedReviewLevel = level === "ultra" ? "deep" : level;
+  if (normalized === "quick") {
     return [QUICK_UNIFIED_LENS];
   }
-  if (options?.smallDiff) {
-    // Small 1-2 file PRs (<= 150 lines): cap at 2 crisp lenses (primary correctness/wiring + security)
-    return [FINDER_LENSES[0], FINDER_LENSES[2]];
-  }
-  if (level === "deep") {
+  if (normalized === "deep") {
     return [...FINDER_LENSES, ARCHITECTURE_CONTRACTS_LENS];
   }
   return [...FINDER_LENSES];
@@ -371,23 +375,21 @@ export function buildTriagePrompt(
   options?: { diffInlined?: boolean; hasOperatorInstructions?: boolean },
 ): string {
   const diffInlined = options?.diffInlined ?? true;
-  const smallDiff = isSmallDiffPr(snapshot);
+  const normalizedRequested = normalizeReviewLevelSetting(requestedLevel);
   const levelConstraint =
-    requestedLevel !== "auto"
-      ? `**Operator Override:** The caller explicitly requested \`--level ${requestedLevel}\`. You MUST set \`review_level: "${requestedLevel}"\` and size your specialist team accordingly (` +
-        (requestedLevel === "quick"
+    normalizedRequested !== "auto"
+      ? `**Operator Override:** The caller explicitly requested \`--level ${requestedLevel}\`${requestedLevel === "ultra" ? ` (mapped to \`deep\`)` : ""}. You MUST set \`review_level: "${normalizedRequested}"\` and size your specialist team accordingly (` +
+        (normalizedRequested === "quick"
           ? `1 focused unified specialist, rollouts=1`
-          : smallDiff
-            ? `at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} crisp, non-overlapping specialists with rollouts=1`
-            : requestedLevel === "standard"
-              ? `2-3 crisp, non-overlapping specialists`
-              : `3-4 crisp, non-overlapping specialists`) +
+          : normalizedRequested === "standard"
+            ? `2-3 crisp, non-overlapping specialists`
+            : `3-4 crisp, non-overlapping specialists with dual-rollout security coverage`) +
         `).`
-      : `**Auto Level Selection:** Heuristic baseline suggests \`${deterministicHint.level}\` (${deterministicHint.reason}), based on ${snapshot.changedFiles.length} changed file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile changed line(s). Choose the true \`review_level\` (\`quick\`, \`standard\`, or \`deep\`) from the actual code risk.`;
+      : `**Auto Level Selection:** Heuristic baseline suggests \`${deterministicHint.level}\` (${deterministicHint.reason}), based on ${snapshot.changedFiles.length} changed file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile changed line(s). Choose \`standard\` or \`deep\` based on actual code risk (\`quick\` is reserved strictly for explicit operator \`--level quick\` opt-in; never downgrade small diffs or high-risk changes to 1-specialist \`quick\`).`;
 
   const inspectionDirective = diffInlined
-    ? `The complete PR diff is already included above. Do NOT call any file-reading or search tools — immediately call \`submit_triage\` on this turn with 2–4 crisp, non-overlapping specialist briefs (designing an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers**, or 1 unified specialist for trivial \`quick\` PRs).`
-    : `Inspect the untrusted PR snapshot above (manifest and diff stat; if you need \`git_diff(path=...)\` or \`read_file(...)\` to clarify ambiguous risk on key files, batch independent lookups in parallel in a single turn and stay well within ${DEFAULT_MAX_TURNS_TRIAGE} turns) and design an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers** (or 1 unified specialist for trivial \`quick\` PRs).`;
+    ? `The complete PR diff is already included above. Do NOT call any file-reading or search tools — immediately call \`submit_triage\` on this turn with 2–4 crisp, non-overlapping specialist briefs (designing an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers**, or 1 unified specialist only when the operator explicitly requested \`quick\`).`
+    : `Inspect the untrusted PR snapshot above (manifest and diff stat; if you need \`git_diff(path=...)\` or \`read_file(...)\` to clarify ambiguous risk on key files, batch independent lookups in parallel in a single turn and stay well within ${DEFAULT_MAX_TURNS_TRIAGE} turns) and design an optimal team of **2 to 4 crisp, non-overlapping Stage 1 specialist reviewers** (or 1 unified specialist only when the operator explicitly requested \`quick\`).`;
 
   const lines = [
     `## Your Role: Stage 0 — Dynamic Triage Orchestrator`,
@@ -397,22 +399,12 @@ export function buildTriagePrompt(
     levelConstraint,
     ``,
     `### Specialist Roster Design Rules`,
-    `1. **Right-Size & Avoid Overlap (Target 2–4 Specialists):** Do NOT over-spawn redundant or overlapping specialists on small 2–4 file PRs. Give each specialist a unique slug \`id\`, a clear \`label\`, the concrete \`focus_files\` from the PR manifest it should prioritize, and a razor-sharp \`focus_prompt\` naming the exact invariants, callers, failure modes, edge cases, wiring, or rollout hazards to inspect.`,
+    `1. **Full Multi-Perspective Coverage Without Overlap (Target 2–4 Specialists):** Give each specialist a unique slug \`id\`, a clear \`label\`, the concrete \`focus_files\` from the PR manifest it should prioritize, and a razor-sharp \`focus_prompt\` naming the exact invariants, callers, failure modes, edge cases, wiring, or rollout hazards to inspect.`,
     `2. **Mandatory Security Coverage:** Whenever \`review_level !== "quick"\` OR \`is_high_risk === true\`, you MUST include **1 specialist with \`is_security: true\`** dedicated to Daybreak attack-path security auditing grounded in \`<threat_model>\`. (\`submit_triage\` will reject non-quick / high-risk plans missing an \`is_security: true\` specialist.)`,
-    `3. **Surgical Multi-Rollout (Security Primary Only):** Reserve \`rollouts: 2\` **ONLY for the single primary \`is_security: true\` specialist** when \`is_high_risk === true\` or \`review_level === "deep"\` so two independent stochastic rollouts converge on subtle attack paths. Set \`rollouts: 1\` for all non-security specialists (total Finder runs are capped at ${DEFAULT_MAX_TOTAL_FINDERS}).`,
-    `4. **Avoid Bloat on Trivial PRs:** For small, low-risk PRs (\`review_level: "quick"\`, \`is_high_risk: false\`), emit 1 crisp unified specialist with \`rollouts: 1\`.`,
+    `3. **Surgical Multi-Rollout (Security Primary Only):** Reserve \`rollouts: 2\` **ONLY for the single primary \`is_security: true\` specialist** when \`is_high_risk === true\` or \`review_level === "deep"\` so two independent stochastic rollouts converge on subtle attack paths (including on small high-risk PRs). Set \`rollouts: 1\` for all non-security specialists (total Finder runs are capped at ${DEFAULT_MAX_TOTAL_FINDERS}).`,
+    `4. **Explicit Quick Mode Only:** Emit 1 unified specialist with \`rollouts: 1\` ONLY when the operator explicitly requested \`--level quick\`.`,
+    `5. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
   ];
-
-  if (smallDiff) {
-    lines.push(
-      `5. **Small-Diff Specialist Budget (ENFORCED):** This PR changes only ${snapshot.changedFiles.length} file(s) and ${snapshot.nonLockfileChangedLines} non-lockfile line(s) (<= ${SMALL_DIFF_MAX_FILES} files and <= ${SMALL_DIFF_MAX_LINES} lines). Emit **at most ${SMALL_DIFF_MAX_TOTAL_FINDERS} specialist(s)** with \`rollouts: 1\` (e.g., 1 primary correctness/wiring specialist + 1 security specialist if high-risk, or 1 unified specialist if low-risk). Extra specialists or \`rollouts: 2\` will be capped to ${SMALL_DIFF_MAX_TOTAL_FINDERS} total Finder runs.`,
-      `6. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
-    );
-  } else {
-    lines.push(
-      `5. **Terminate Cleanly:** Call \`submit_triage\` ONCE as soon as your plan is ready (do NOT call \`submit_findings\` or \`submit_verification\`).`,
-    );
-  }
 
   if (options?.hasOperatorInstructions) {
     lines.push(``, OPERATOR_INSTRUCTIONS_STAGE_REMINDER);
@@ -498,9 +490,9 @@ export interface ExpandedFinderRun {
 
 /**
  * Expands a validated Stage 0 `TriageSubmission` into Stage 1 Finder runs,
- * allowing `rollouts: 2` (`#r1`, `#r2`) ONLY on the single primary `is_security: true`
- * specialist when `is_high_risk || effectiveLevel === "deep"` (and NOT on small diffs),
- * while enforcing a strict cap on total Finder runs (<= 2 on small diffs, default <= 5).
+ * allowing `rollouts: 2` (`#r1`, `#r2`) on the single primary `is_security: true`
+ * specialist whenever `is_high_risk || effectiveLevel === "deep"`, while enforcing
+ * a strict cap on total Finder runs (default <= 5).
  */
 export function expandTriageSpecialistsToFinders(
   triage: TriageSubmission,
@@ -508,6 +500,7 @@ export function expandTriageSpecialistsToFinders(
     allowMultiRollout?: boolean;
     maxTotalFinders?: number;
     requestedLevel?: ReviewLevelSetting;
+    /** @deprecated Ignored; small diffs always receive full multi-lens and multi-rollout coverage. */
     smallDiff?: boolean;
     hasOperatorInstructions?: boolean;
   } = {},
@@ -515,35 +508,38 @@ export function expandTriageSpecialistsToFinders(
   effectiveLevel: ResolvedReviewLevel;
   runs: ExpandedFinderRun[];
 } {
-  const smallDiff = Boolean(options.smallDiff);
-  const allowMultiRollout = smallDiff ? false : (options.allowMultiRollout ?? true);
-  const requestedMax = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS);
-  const maxTotalFinders = smallDiff
-    ? Math.min(requestedMax, SMALL_DIFF_MAX_TOTAL_FINDERS)
-    : requestedMax;
+  const allowMultiRollout = options.allowMultiRollout ?? true;
+  const maxTotalFinders = Math.max(1, options.maxTotalFinders ?? DEFAULT_MAX_TOTAL_FINDERS);
+  const normalizedRequested = options.requestedLevel
+    ? normalizeReviewLevelSetting(options.requestedLevel)
+    : undefined;
+  const rawEffectiveLevel: ResolvedReviewLevel =
+    normalizedRequested && normalizedRequested !== "auto" ? normalizedRequested : triage.review_level;
   const effectiveLevel: ResolvedReviewLevel =
-    options.requestedLevel && options.requestedLevel !== "auto" ? options.requestedLevel : triage.review_level;
+    (!normalizedRequested || normalizedRequested === "auto") && rawEffectiveLevel === "quick"
+      ? "standard"
+      : rawEffectiveLevel;
 
   const specialistCap = Math.min(5, maxTotalFinders);
   let specialists = triage.specialists.slice(0, specialistCap);
   if (
     triage.specialists.length > specialistCap &&
     specialistCap >= 2 &&
-    options.requestedLevel !== "quick" &&
+    normalizedRequested !== "quick" &&
     !specialists.some((s) => s.is_security)
   ) {
-    // Preserve mandatory security coverage when capping specialists (e.g., small high-risk PRs -> [primary, security])
+    // Preserve mandatory security coverage when capping specialists
     const primarySecurity = triage.specialists.find((s) => s.is_security);
     if (primarySecurity) {
       specialists = [...specialists.slice(0, specialistCap - 1), primarySecurity];
     }
   }
-  if (options.requestedLevel === "quick" && specialists.length > 1) {
+  if (normalizedRequested === "quick" && specialists.length > 1) {
     specialists = specialists.slice(0, 1);
   }
 
-  // Allow rollouts: 2 ONLY on the single primary is_security: true specialist when high-risk or deep
-  // (never on small diffs) and within the maxTotalFinders budget (default <= 5).
+  // Allow rollouts: 2 on the single primary is_security: true specialist when high-risk or deep
+  // and within the maxTotalFinders budget (default <= 5).
   const eligibleForSecurityDualRollout =
     allowMultiRollout &&
     effectiveLevel !== "quick" &&
@@ -1168,6 +1164,7 @@ interface TriageTaskInput {
   thinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
   maxTurns: number;
   inlineOnly: boolean;
+  allowQuick: boolean;
   requestId: string;
 }
 
@@ -1184,6 +1181,7 @@ interface FinderTaskInput {
   brief: string;
   thinkingLevel: ReturnType<typeof mapEffortToThinkingLevel>;
   maxTurns: number;
+  softWrapUpAfterTurns: number;
   waitForPrewarm: boolean;
   prewarmFallbackMs: number;
   isPrewarmLeader: boolean;
@@ -1239,7 +1237,6 @@ interface OrchestratorInput {
   enableMultiRollout: boolean;
   enableTieBreaker: boolean;
   requestedLevel: ReviewLevelSetting;
-  smallDiff: boolean;
   hasOperatorInstructions: boolean;
   fallbackLevel: ResolvedReviewLevel;
   fallbackLevelReason: string;
@@ -1712,14 +1709,14 @@ export async function runAesotericReview(
   const explicitFinderMaxTurns =
     request.maxTurnsFinder !== undefined ? Math.max(1, Math.floor(request.maxTurnsFinder)) : undefined;
   const maxTurnsVerifier = request.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER;
-  const softWrapUpAfterTurns =
+  const explicitSoftWrapUpAfterTurns =
     request.softWrapUpAfterTurns !== undefined
       ? Math.max(0, Math.floor(request.softWrapUpAfterTurns))
-      : DEFAULT_SOFT_WRAP_UP_AFTER_TURNS;
-  const verifierSoftWrapUpAfterTurns =
-    request.verifierSoftWrapUpAfterTurns !== undefined
-      ? Math.max(0, Math.floor(request.verifierSoftWrapUpAfterTurns))
       : undefined;
+  const effectiveVerifierSoftWrapUpAfterTurns = resolveVerifierSoftWrapUpAfterTurns(
+    maxTurnsVerifier,
+    request.verifierSoftWrapUpAfterTurns,
+  );
   const maxTokensPerTurn = request.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS;
   const requestedSubmitOnlyMaxTokens =
     request.submitOnlyMaxTokens !== undefined &&
@@ -1826,8 +1823,7 @@ export async function runAesotericReview(
   }
 
   const deterministicLevel = classifyReviewLevel(snapshot, requestedLevel);
-  const smallDiff = isSmallDiffPr(snapshot);
-  const fallbackLenses = selectFinderLenses(deterministicLevel.level, { smallDiff });
+  const fallbackLenses = selectFinderLenses(deterministicLevel.level);
 
   // Strict trust boundary & two-message KV prefix layout:
   // - `messages[0]` (`system`): 100% trusted policy + base-ref rules + base-ref threat model + optional trusted operator instructions (ZERO untrusted PR data!)
@@ -1840,7 +1836,7 @@ export async function runAesotericReview(
     `Built shared prefix (system=${sharedSystemPrompt.length} chars, userPrPrefix=${sharedUserPrPrefix.length} chars, ` +
       `diff=${snapshot.unifiedDiff.length} chars [${diffInlined ? "inline" : "manifest-only"}], ` +
       `triage=${enableTriage}, multiRollout=${enableMultiRollout}, tieBreaker=${enableTieBreaker}, ` +
-      `smallDiff=${smallDiff}, operatorInstructions=${hasOperatorInstructions}, ` +
+      `operatorInstructions=${hasOperatorInstructions}, ` +
       `fallbackLevel=${deterministicLevel.level} [${deterministicLevel.reason}], ` +
       `files=${snapshot.changedFiles.length}, lines=${snapshot.nonLockfileChangedLines}, filtered=${snapshot.filteredLockfiles.length}, ` +
       `instructions=[${snapshot.instructions.loadedFiles.join(",")}], threat_model=${snapshot.threatModel.source})`,
@@ -1963,8 +1959,8 @@ export async function runAesotericReview(
     headSha: snapshot.headSha,
     sharedSystemPrompt,
     githubContext: request.githubContext,
-    softWrapUpAfterTurns,
-    ...(verifierSoftWrapUpAfterTurns !== undefined ? { verifierSoftWrapUpAfterTurns } : {}),
+    softWrapUpAfterTurns: explicitSoftWrapUpAfterTurns ?? DEFAULT_SOFT_WRAP_UP_AFTER_TURNS,
+    verifierSoftWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
     onTurnProgress: ({ conversationId, turn, toolName, softWrapUpTriggered, submitOnly }) => {
       const meta = conversationMeta.get(conversationId);
       const label = meta?.label ?? `Agent`;
@@ -1997,12 +1993,12 @@ export async function runAesotericReview(
     }
   };
 
-  // Proactive Stage 1 & Stage 2 wall-clock budget state:
+  // Proactive Stage 1 & Stage 2 emergency wall-clock budget state:
   // - Stage 1 timers are armed ONLY when Stage 1 launches (never during Stage 0 Triage):
-  //   * 40% of remaining reviewTimeoutMs budget -> switch active Finders to submit-only mode (with submitOnlyMaxTokens cap)
-  //   * 65% of remaining reviewTimeoutMs budget -> hard-abort any straggler Finder via its own per-Finder AbortController
-  //     (never touching the global review abort controller), guaranteeing >=35% of remaining budget for Stage 2 Verifiers!
-  // - Stage 2 timer is armed ONLY when Stage 2 launches (clusters.length > 0), at 75% of the remaining
+  //   * 65% of remaining reviewTimeoutMs budget -> switch active Finders to submit-only mode (with submitOnlyMaxTokens cap)
+  //   * 80% of remaining reviewTimeoutMs budget -> hard-abort any straggler Finder via its own per-Finder AbortController
+  //     (never touching the global review abort controller), guaranteeing >=20% of remaining budget for Stage 2 Verifiers!
+  // - Stage 2 timer is armed ONLY when Stage 2 launches (clusters.length > 0), at 65% of the remaining
   //   reviewTimeoutMs budget, switching active Verifiers to submit-only mode before soft timeout.
   let timeoutArmedAt: number | undefined;
   let stage1Completed = false;
@@ -2185,7 +2181,10 @@ export async function runAesotericReview(
             }
             partialState.triageConversationId = convId;
             conversationMeta.set(convId, { stage: "triage", label: "Stage 0 Triage" });
-            registerTriageConversation(convId, { inlineOnly: task.input.inlineOnly });
+            registerTriageConversation(convId, {
+              inlineOnly: task.input.inlineOnly,
+              allowQuick: task.input.allowQuick,
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
@@ -2321,7 +2320,9 @@ export async function runAesotericReview(
                 },
               });
               conversationMeta.set(convId, { stage: "finder", label: agentLabel });
-              registerFinderConversation(convId);
+              registerFinderConversation(convId, {
+                softWrapUpAfterTurns: task.input.softWrapUpAfterTurns,
+              });
               if (stage1CutoffTriggered && !stage1Completed && !isStopped()) {
                 const sec = stage1CutoffSec ?? 1;
                 finderAbortedByCutoffSec = sec;
@@ -2426,7 +2427,9 @@ export async function runAesotericReview(
               partialState.startedVerifierConversations.set(cluster.clusterId, convId);
               activeVerifierConversations.add(convId);
               conversationMeta.set(convId, { stage: "verifier", label: agentLabel });
-              registerCandidateVerifierConversation(convId, cluster.primary);
+              registerCandidateVerifierConversation(convId, cluster.primary, {
+                softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
+              });
               if (stage2WrapUpTriggered && !stage2Completed && !isStopped()) {
                 enterSubmitOnlyMode(convId, "submit_verification");
               }
@@ -2501,7 +2504,9 @@ export async function runAesotericReview(
             }
             partialState.startedTieBreakerConversations.set(cluster.clusterId, convId);
             conversationMeta.set(convId, { stage: "tie_breaker", label: agentLabel });
-            registerCandidateVerifierConversation(convId, cluster.primary);
+            registerCandidateVerifierConversation(convId, cluster.primary, {
+              softWrapUpAfterTurns: effectiveVerifierSoftWrapUpAfterTurns,
+            });
           },
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
@@ -2602,6 +2607,7 @@ export async function runAesotericReview(
                 thinkingLevel: task.input.triageThinkingLevel,
                 maxTurns: task.input.triageMaxTurns,
                 inlineOnly: task.input.triageInlineOnly,
+                allowQuick: task.input.requestedLevel === "quick",
                 requestId: `${task.input.reviewRunId}:triage`,
               },
               { ownership: { kind: "task", taskId: task.id } },
@@ -2630,6 +2636,11 @@ export async function runAesotericReview(
           triageCtx.reviewLevel,
           task.input.explicitFinderMaxTurns,
         );
+        const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+          triageCtx.reviewLevel,
+          finderMaxTurns,
+          explicitSoftWrapUpAfterTurns,
+        );
         partialState.triageStatus = triageCtx.triageStatus;
         partialState.reviewLevel = triageCtx.reviewLevel;
         partialState.reviewLevelReason = triageCtx.reviewLevelReason;
@@ -2655,6 +2666,7 @@ export async function runAesotericReview(
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
                 maxTurns: finderMaxTurns,
+                softWrapUpAfterTurns: finderSoftWrapUp,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -2710,7 +2722,6 @@ export async function runAesotericReview(
             allowMultiRollout: task.input.enableMultiRollout,
             maxTotalFinders: DEFAULT_MAX_TOTAL_FINDERS,
             requestedLevel: task.input.requestedLevel,
-            smallDiff: task.input.smallDiff,
             hasOperatorInstructions: task.input.hasOperatorInstructions,
           });
           triageCtx = {
@@ -2721,7 +2732,7 @@ export async function runAesotericReview(
             reviewLevel: expanded.effectiveLevel,
             reviewLevelReason:
               task.input.requestedLevel !== "auto"
-                ? `triage (override: ${task.input.requestedLevel}): ${triageResult.triage.rationale}`
+                ? `triage (override: ${task.input.requestedLevel}${task.input.requestedLevel === "ultra" ? " -> deep" : ""}): ${triageResult.triage.rationale}`
                 : `triage: ${triageResult.triage.rationale}`,
             specialistsCount: new Set(expanded.runs.map((r) => r.specialistId)).size,
           };
@@ -2754,6 +2765,11 @@ export async function runAesotericReview(
           triageCtx.reviewLevel,
           task.input.explicitFinderMaxTurns,
         );
+        const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+          triageCtx.reviewLevel,
+          finderMaxTurns,
+          explicitSoftWrapUpAfterTurns,
+        );
         partialState.triageResult = triageCtx.triageResult;
         partialState.triageStatus = triageCtx.triageStatus;
         partialState.triageDurationMs = triageCtx.triageDurationMs;
@@ -2781,6 +2797,7 @@ export async function runAesotericReview(
                 brief: spec.brief,
                 thinkingLevel: task.input.finderThinkingLevel,
                 maxTurns: finderMaxTurns,
+                softWrapUpAfterTurns: finderSoftWrapUp,
                 waitForPrewarm: usePrewarmBarrier && idx > 0,
                 prewarmFallbackMs: task.input.prewarmFallbackMs,
                 isPrewarmLeader: usePrewarmBarrier && idx === 0,
@@ -2836,6 +2853,11 @@ export async function runAesotericReview(
             cp.triageCtx.reviewLevel,
             task.input.explicitFinderMaxTurns,
           );
+          const finderSoftWrapUp = resolveFinderSoftWrapUpAfterTurns(
+            cp.triageCtx.reviewLevel,
+            finderMaxTurns,
+            explicitSoftWrapUpAfterTurns,
+          );
           const batchEnd = Math.min(cp.nextIndex + task.input.finderConcurrency, cp.finderLaunchSpecs.length);
           await runtime.commit(async (tx) => {
             const activeTaskIds: TaskId<FinderTaskOutput>[] = [];
@@ -2849,6 +2871,7 @@ export async function runAesotericReview(
                   brief: spec.brief,
                   thinkingLevel: task.input.finderThinkingLevel,
                   maxTurns: finderMaxTurns,
+                  softWrapUpAfterTurns: finderSoftWrapUp,
                   waitForPrewarm: false,
                   prewarmFallbackMs: task.input.prewarmFallbackMs,
                   isPrewarmLeader: false,
@@ -3341,7 +3364,6 @@ export async function runAesotericReview(
               enableMultiRollout,
               enableTieBreaker,
               requestedLevel,
-              smallDiff,
               hasOperatorInstructions,
               fallbackLevel: deterministicLevel.level,
               fallbackLevelReason: deterministicLevel.reason,

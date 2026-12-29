@@ -1,6 +1,6 @@
 {
   "name": "@aesoteric/integrations",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Thin agent skills and rules for Pi, Claude Code, OpenCode, and Cursor invoking `aesoteric review --agent`",
   "type": "module",
   "license": "MIT",

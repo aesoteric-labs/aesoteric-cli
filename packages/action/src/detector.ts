@@ -62,7 +62,7 @@ export function isCrossRepoForkPr(payload: GitHubEventPayload, repository: strin
  */
 export function detectActionMode(
   ctx: ActionRuntimeContext,
-  inputs: Pick<ActionInputs, "mode" | "prompt" | "triggerPhrase" | "labelTrigger">,
+  inputs: Pick<ActionInputs, "mode" | "prompt" | "jsonSchema" | "triggerPhrase" | "labelTrigger">,
 ): ModeDetectionResult {
   const { eventName, eventPayload, repository } = ctx;
   const pr = eventPayload.pull_request;
@@ -139,12 +139,13 @@ export function detectActionMode(
     };
   }
 
-  // PR events -> review (unless an explicit agent prompt or jsonSchema is provided without review)
+  // PR events -> multi-agent review by default (passing `prompt` as extra review instructions),
+  // switching to headless `agent` mode only when `json_schema` is explicitly supplied (or `mode: agent`).
   if (eventName === "pull_request" || eventName === "pull_request_target") {
-    if (inputs.prompt.trim().length > 0) {
+    if (inputs.jsonSchema) {
       return {
         mode: "agent",
-        reason: `Explicit prompt supplied on ${eventName}`,
+        reason: `Explicit json_schema supplied on ${eventName}`,
         ...(issueNumber !== undefined ? { issueNumber } : {}),
         isPullRequest: true,
         isForkPr,
@@ -152,7 +153,10 @@ export function detectActionMode(
     }
     return {
       mode: "review",
-      reason: `Automatic multi-agent PR code review on ${eventName}`,
+      reason:
+        inputs.prompt.trim().length > 0
+          ? `Automatic multi-agent PR code review with extra instructions on ${eventName}`
+          : `Automatic multi-agent PR code review on ${eventName}`,
       ...(issueNumber !== undefined ? { issueNumber } : {}),
       isPullRequest: true,
       isForkPr,
@@ -160,10 +164,12 @@ export function detectActionMode(
   }
 
   // Scheduled / dispatch / push automation
-  if (inputs.prompt.trim().length > 0) {
+  if (inputs.prompt.trim().length > 0 || inputs.jsonSchema) {
     return {
       mode: "agent",
-      reason: `Headless agent prompt on ${eventName}`,
+      reason: inputs.jsonSchema
+        ? `Headless structured json_schema agent on ${eventName}`
+        : `Headless agent prompt on ${eventName}`,
       ...(issueNumber !== undefined ? { issueNumber } : {}),
       isPullRequest,
       isForkPr,

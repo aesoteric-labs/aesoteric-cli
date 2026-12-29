@@ -40,10 +40,10 @@ import type {
 
 const VALID_MODES = new Set<ActionModeInput>(["auto", "review", "agent", "tag"]);
 const VALID_EFFORTS = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
-const VALID_LEVELS = new Set<ReviewLevelSetting>(["auto", "quick", "standard", "deep"]);
+const VALID_LEVELS = new Set<ReviewLevelSetting>(["auto", "quick", "standard", "deep", "ultra"]);
 
 export const DEFAULT_ACTION_AGENT_MAX_TURNS = 40;
-export const DEFAULT_ACTION_TIMEOUT_MINUTES = 15;
+export const DEFAULT_ACTION_TIMEOUT_MINUTES = 30;
 export const MIN_ACTION_TIMEOUT_MINUTES = 1;
 export const MAX_ACTION_TIMEOUT_MINUTES = 120;
 export const SOFT_TIMEOUT_GRACE_MS = 90_000;
@@ -115,7 +115,7 @@ export function parseActionInputsFromEnv(env: NodeJS.ProcessEnv = process.env): 
 
   const rawLevel = (readInput(env, "level") || "auto").toLowerCase() as ReviewLevelSetting;
   if (!VALID_LEVELS.has(rawLevel)) {
-    throw new Error(`Invalid level: ${JSON.stringify(rawLevel)} (expected auto|quick|standard|deep)`);
+    throw new Error(`Invalid level: ${JSON.stringify(rawLevel)} (expected auto|quick|standard|deep|ultra)`);
   }
 
   const rawFailOn = readInput(env, "fail_on").toLowerCase();
@@ -463,6 +463,11 @@ export async function runAesotericAction(
         `, timeout=${timeoutMinutes}m [soft-deadline=${(reviewTimeoutMs / 1000).toFixed(0)}s]` +
         `, extraInstructions=${Boolean(extraInstructions)})`,
     );
+    if (inputs.writeMode) {
+      logProgress(
+        `WARNING: write_mode=true is ignored in read-only review mode (set mode: agent explicitly for write-authorized PR automation).`,
+      );
+    }
 
     const reviewOut = await runReviewWorkflow({
       source,
@@ -626,26 +631,51 @@ export async function runAesotericAction(
     : inputs.prompt.trim() || "Analyze the repository and summarize the current changes.";
 
   const effectiveAgentMaxTurns = inputs.maxTurns ?? DEFAULT_ACTION_AGENT_MAX_TURNS;
+  const timeoutMinutes = inputs.timeoutMinutes ?? DEFAULT_ACTION_TIMEOUT_MINUTES;
+  const agentTimeoutMs =
+    options.reviewTimeoutMs !== undefined
+      ? Math.max(1, Math.floor(options.reviewTimeoutMs))
+      : computeSoftReviewTimeoutMs(timeoutMinutes);
+  const agentTimeoutController = new AbortController();
+  const agentTimeoutTimer = setTimeout(() => {
+    const deadlineSec = Math.max(1, Math.round(agentTimeoutMs / 1000));
+    logProgress(
+      `${detected.mode} mode reached soft timeout (${deadlineSec}s) — aborting active run cleanly`,
+    );
+    agentTimeoutController.abort(
+      new Error(`Action ${detected.mode} mode reached soft timeout (${deadlineSec}s)`),
+    );
+  }, agentTimeoutMs);
+  agentTimeoutTimer.unref?.();
+  const combinedAgentSignal = options.abortSignal
+    ? AbortSignal.any([options.abortSignal, agentTimeoutController.signal])
+    : agentTimeoutController.signal;
+
   logProgress(
-    `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, writeMode=${Boolean(gate.writeAuthorization)})`,
+    `Starting ${detected.mode} mode (event=${ctx.eventName}, model=${inputs.model}, effort=${inputs.effort}, maxTurns=${effectiveAgentMaxTurns}, timeout=${timeoutMinutes}m [soft-deadline=${(agentTimeoutMs / 1000).toFixed(0)}s], writeMode=${Boolean(gate.writeAuthorization)})`,
   );
 
   try {
-    const agentOut = await runAgentWorkflow({
-      repoPath: ctx.repoPath,
-      prompt: taskPrompt,
-      untrustedContext,
-      writeAuthorization: gate.writeAuthorization,
-      allowBash: Boolean(gate.writeAuthorization && inputs.allowBash),
-      jsonSchema: inputs.jsonSchema,
-      maxTurns: effectiveAgentMaxTurns,
-      apiKey: inputs.apiKey,
-      baseUrl: inputs.baseUrl,
-      modelId: inputs.model,
-      effort: inputs.effort,
-      strictZdr: inputs.strictZdr,
-      abortSignal: options.abortSignal,
-    });
+    let agentOut;
+    try {
+      agentOut = await runAgentWorkflow({
+        repoPath: ctx.repoPath,
+        prompt: taskPrompt,
+        untrustedContext,
+        writeAuthorization: gate.writeAuthorization,
+        allowBash: Boolean(gate.writeAuthorization && inputs.allowBash),
+        jsonSchema: inputs.jsonSchema,
+        maxTurns: effectiveAgentMaxTurns,
+        apiKey: inputs.apiKey,
+        baseUrl: inputs.baseUrl,
+        modelId: inputs.model,
+        effort: inputs.effort,
+        strictZdr: inputs.strictZdr,
+        abortSignal: combinedAgentSignal,
+      });
+    } finally {
+      clearTimeout(agentTimeoutTimer);
+    }
     logProgress(
       `${detected.mode} mode completed (turns=${agentOut.turnsCount ?? 0}, toolCalls=${agentOut.toolCallsCount ?? 0})`,
     );
