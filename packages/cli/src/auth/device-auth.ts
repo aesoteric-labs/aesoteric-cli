@@ -102,13 +102,26 @@ export function buildDeviceClientLabel(options?: {
   return raw.slice(0, 80);
 }
 
-export function isSafeBrowserUrl(rawUrl: unknown): rawUrl is string {
+export function isSafeBrowserUrl(
+  rawUrl: unknown,
+  options?: { requireHttps?: boolean },
+): rawUrl is string {
   if (typeof rawUrl !== "string" || !rawUrl || UNSAFE_SHELL_CHARS.test(rawUrl)) {
     return false;
   }
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    if (parsed.protocol === "http:" && !options?.requireHttps) {
+      const host = parsed.hostname.toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    }
+    return false;
   } catch {
     return false;
   }
@@ -328,6 +341,13 @@ export async function runBrowserDeviceAuth(
   const commandHint = options.commandHint ?? "aesoteric install-github-action";
 
   const cleanOrigin = options.apiOrigin.trim().replace(/\/+$/, "");
+  let requireHttps = true;
+  try {
+    const parsedOrigin = new URL(cleanOrigin);
+    requireHttps = parsedOrigin.protocol === "https:";
+  } catch {
+    throw new DeviceAuthError(`Invalid API origin: ${cleanOrigin}`, "bad_request");
+  }
   const deviceUrl = `${cleanOrigin}/auth/cli/device`;
   const tokenUrl = `${cleanOrigin}/auth/cli/token`;
 
@@ -395,7 +415,7 @@ export async function runBrowserDeviceAuth(
         "server_error",
       );
     }
-    if (!isSafeBrowserUrl(verificationUri)) {
+    if (!isSafeBrowserUrl(verificationUri, { requireHttps })) {
       throw new DeviceAuthError(
         `Refusing unsafe verification_uri returned by ${deviceUrl}.`,
         "server_error",
@@ -404,13 +424,20 @@ export async function runBrowserDeviceAuth(
     if (
       rawVerificationUriComplete !== undefined &&
       rawVerificationUriComplete !== null &&
-      rawVerificationUriComplete !== "" &&
-      !isSafeBrowserUrl(rawVerificationUriComplete)
+      rawVerificationUriComplete !== ""
     ) {
-      throw new DeviceAuthError(
-        `Refusing unsafe verification_uri_complete returned by ${deviceUrl}.`,
-        "server_error",
-      );
+      if (!isSafeBrowserUrl(rawVerificationUriComplete, { requireHttps })) {
+        throw new DeviceAuthError(
+          `Refusing unsafe verification_uri_complete returned by ${deviceUrl}.`,
+          "server_error",
+        );
+      }
+      if (new URL(rawVerificationUriComplete).origin !== new URL(verificationUri).origin) {
+        throw new DeviceAuthError(
+          `Refusing verification_uri_complete with mismatched origin from ${deviceUrl}.`,
+          "server_error",
+        );
+      }
     }
 
     const verificationUriComplete =
@@ -418,8 +445,16 @@ export async function runBrowserDeviceAuth(
         ? rawVerificationUriComplete
         : verificationUri;
 
-    let intervalMs = Math.max(1, Number(startPayload?.interval) || 5) * 1000;
-    const expiresInS = Math.max(10, Number(startPayload?.expires_in) || 600);
+    const rawInterval = Number(startPayload?.interval);
+    let intervalMs =
+      (Number.isFinite(rawInterval) && rawInterval > 0
+        ? Math.min(60, Math.max(1, rawInterval))
+        : 5) * 1000;
+    const rawExpiresIn = Number(startPayload?.expires_in);
+    const expiresInS =
+      Number.isFinite(rawExpiresIn) && rawExpiresIn > 0
+        ? Math.min(3600, Math.max(10, rawExpiresIn))
+        : 600;
     const deadline = nowImpl() + expiresInS * 1000;
 
     out(`\nConfirm this code in your browser:  ${userCode}\n`);
@@ -450,14 +485,16 @@ export async function runBrowserDeviceAuth(
       if (nowImpl() >= deadline) break;
 
       let pollResp: Response;
+      let payload: Record<string, unknown> | null;
       try {
         pollResp = await postJson(
           tokenUrl,
           { device_code: deviceCode },
           { fetchImpl, signal: abortController.signal, timeoutMs: TOKEN_POLL_TIMEOUT_MS },
         );
+        payload = await readBoundedJson(pollResp, tokenUrl);
       } catch (err) {
-        if (err instanceof DeviceAuthError && err.code === "cancelled") {
+        if (err instanceof DeviceAuthError && (err.code === "cancelled" || err.code === "server_error")) {
           throw err;
         }
         consecutiveErrors += 1;
@@ -473,11 +510,9 @@ export async function runBrowserDeviceAuth(
         continue;
       }
 
-      const payload = await readBoundedJson(pollResp, tokenUrl);
-
       if (pollResp.status === 200) {
         const apiKey = typeof payload?.api_key === "string" ? payload.api_key.trim() : "";
-        if (!apiKey || /[\x00-\x1f\x7f]/.test(apiKey)) {
+        if (!apiKey || /[\s\x00-\x1f\x7f]/.test(apiKey)) {
           throw new DeviceAuthError(
             "Server approved the request but did not return a valid API key.",
             "server_error",
@@ -501,8 +536,10 @@ export async function runBrowserDeviceAuth(
         if (errCode === "slow_down") {
           const serverInterval = Number(payload?.interval);
           const serverIntervalMs =
-            Number.isFinite(serverInterval) && serverInterval > 0 ? serverInterval * 1000 : 0;
-          intervalMs = Math.max(intervalMs + 5000, serverIntervalMs);
+            Number.isFinite(serverInterval) && serverInterval > 0
+              ? Math.min(60, Math.max(1, serverInterval)) * 1000
+              : 0;
+          intervalMs = Math.min(60_000, Math.max(intervalMs + 5000, serverIntervalMs));
           nextWaitMs = intervalMs;
           continue;
         }

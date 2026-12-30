@@ -34,8 +34,11 @@ export const GITHUB_REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const ALLOWED_LEVELS: readonly ReviewLevelSetting[] = ["auto", "quick", "standard", "deep", "ultra"];
 const ALLOWED_EFFORTS: readonly ReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"];
-const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const PROTECTED_BRANCH_NAMES = new Set(["main", "master", "head"]);
 const DEFAULT_SUBPROCESS_TIMEOUT_MS = 30_000;
+const MIN_TIMEOUT_MINUTES = 1;
+const MAX_TIMEOUT_MINUTES = 120;
 
 export interface CommandResult {
   exitCode: number;
@@ -83,6 +86,31 @@ export interface WorkflowTemplateOptions {
   timeoutMinutes?: number;
 }
 
+interface GhAccessCheck {
+  ok: boolean;
+  reason?: string;
+  notInstalled?: boolean;
+  notAuthenticated?: boolean;
+}
+
+function createSanitizedChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  delete sanitized.AESOTERIC_API_KEY;
+  delete sanitized.INPUT_API_KEY;
+  return sanitized;
+}
+
+function writeFileNoFollow(filePath: string, content: string): void {
+  const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollow;
+  const fd = fs.openSync(filePath, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function validateGitHubRepoSlug(raw: string): string {
   const trimmed = raw.trim();
   if (!GITHUB_REPO_SLUG_RE.test(trimmed)) {
@@ -118,10 +146,10 @@ export function parseGitHubRemoteUrl(remoteUrl: string): string | undefined {
 
   let repoPath: string | undefined;
 
-  // SCP-like SSH syntax: git@github.com:owner/repo(.git)
+  // SCP-like SSH syntax: git@github.com:owner/repo(.git) or git@github.com:/owner/repo(.git)
   const scpMatch = /^(?:[^@:/\s]+@)?github\.com:([^?#]+)$/i.exec(trimmed);
   if (scpMatch) {
-    repoPath = scpMatch[1];
+    repoPath = scpMatch[1].replace(/^\/+/, "");
   } else {
     try {
       const parsed = new URL(trimmed);
@@ -155,18 +183,23 @@ export function parseGitHubRemoteUrl(remoteUrl: string): string | undefined {
 
 export function validateBranchName(raw: string): string {
   const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
   if (
     !trimmed ||
     trimmed.length > 128 ||
-    !SAFE_BRANCH_RE.test(trimmed) ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.includes("/.") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes(".lock/") ||
     trimmed.includes("..") ||
     trimmed.includes("//") ||
     trimmed.includes("@{") ||
-    trimmed.endsWith("/") ||
-    trimmed.endsWith(".") ||
-    trimmed.endsWith(".lock") ||
-    trimmed === "main" ||
-    trimmed === "master"
+    lower.startsWith("refs/") ||
+    !SAFE_BRANCH_RE.test(trimmed) ||
+    PROTECTED_BRANCH_NAMES.has(lower)
   ) {
     throw new Error(
       `Invalid branch name ${JSON.stringify(raw)} (use a safe non-default branch name like '${DEFAULT_INSTALL_BRANCH}').`,
@@ -176,9 +209,9 @@ export function validateBranchName(raw: string): string {
 }
 
 /**
- * Validates and confines a workflow path strictly inside `repoRoot`.
- * Rejects path traversal (`..`), absolute paths, `.git/` writes, non-YAML files,
- * and symlinks anywhere along the target path using `lstatSync`.
+ * Validates and confines a workflow path strictly to `.github/workflows/<file>.yml|.yaml`
+ * inside `repoRoot`, rejecting traversal (`..`), absolute paths, `.git/`, arbitrary repo
+ * paths, non-YAML files, and symlinks anywhere along the target path using `lstatSync`.
  */
 export function resolveSafeWorkflowPath(
   repoRoot: string,
@@ -195,7 +228,7 @@ export function resolveSafeWorkflowPath(
     /^[A-Za-z]:/.test(raw)
   ) {
     throw new Error(
-      `Invalid --workflow-path ${JSON.stringify(workflowPath)}: must be a relative path inside the repository.`,
+      `Invalid --workflow-path ${JSON.stringify(workflowPath)}: must be a relative path inside '.github/workflows/'.`,
     );
   }
 
@@ -217,7 +250,17 @@ export function resolveSafeWorkflowPath(
     }
   }
 
-  const fileName = rawSegments[rawSegments.length - 1];
+  if (
+    rawSegments.length !== 3 ||
+    rawSegments[0] !== ".github" ||
+    rawSegments[1] !== "workflows"
+  ) {
+    throw new Error(
+      `Invalid --workflow-path ${JSON.stringify(workflowPath)}: workflow file must be placed directly inside '.github/workflows/' (e.g. '${DEFAULT_WORKFLOW_PATH}').`,
+    );
+  }
+
+  const fileName = rawSegments[2];
   if (!/\.ya?ml$/i.test(fileName)) {
     throw new Error(
       `Invalid --workflow-path ${JSON.stringify(workflowPath)}: workflow files must end with .yml or .yaml.`,
@@ -278,9 +321,37 @@ export function generateAesotericWorkflowYaml(
   options: Partial<WorkflowTemplateOptions> = {},
 ): string {
   const level = options.level ?? DEFAULT_INSTALL_LEVEL;
+  if (!ALLOWED_LEVELS.includes(level)) {
+    throw new Error(
+      `Invalid workflow level: ${JSON.stringify(level)} (expected auto|quick|standard|deep|ultra).`,
+    );
+  }
+
   const effort = options.effort ?? DEFAULT_INSTALL_EFFORT;
+  if (!ALLOWED_EFFORTS.includes(effort)) {
+    throw new Error(
+      `Invalid workflow effort: ${JSON.stringify(effort)} (expected none|low|medium|high|xhigh|max).`,
+    );
+  }
+
   const failOn = options.failOn;
+  if (failOn !== undefined && !isFindingSeverity(failOn)) {
+    throw new Error(
+      `Invalid workflow fail_on severity: ${JSON.stringify(failOn)} (expected critical|high|medium|low|info).`,
+    );
+  }
+
   const timeoutMinutes = options.timeoutMinutes ?? DEFAULT_INSTALL_TIMEOUT_MINUTES;
+  if (
+    !Number.isFinite(timeoutMinutes) ||
+    !Number.isInteger(timeoutMinutes) ||
+    timeoutMinutes < MIN_TIMEOUT_MINUTES ||
+    timeoutMinutes > MAX_TIMEOUT_MINUTES
+  ) {
+    throw new Error(
+      `Invalid workflow timeout_minutes: ${JSON.stringify(timeoutMinutes)} (expected integer ${MIN_TIMEOUT_MINUTES}..${MAX_TIMEOUT_MINUTES}).`,
+    );
+  }
 
   const lines = [
     "name: Aesoteric Code Review",
@@ -299,15 +370,20 @@ export function generateAesotericWorkflowYaml(
     "jobs:",
     "  review:",
     "    if: >-",
-    "      github.event_name == 'pull_request' ||",
+    "      (",
+    "        github.event_name == 'pull_request' &&",
+    "        github.event.pull_request.head.repo.full_name == github.repository",
+    "      ) ||",
     "      (",
     "        github.event_name == 'issue_comment' &&",
     "        github.event.issue.pull_request &&",
+    "        github.event.comment.user.type != 'Bot' &&",
+    "        contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) &&",
     "        contains(github.event.comment.body, '@aesoteric')",
     "      )",
     "    concurrency:",
     "      group: aesoteric-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}",
-    "      cancel-in-progress: true",
+    "      cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
     "    runs-on: ubuntu-latest",
     `    timeout-minutes: ${timeoutMinutes}`,
     "    steps:",
@@ -333,47 +409,51 @@ export function generateAesotericWorkflowYaml(
 
 /**
  * Formats a concise 2-line plain-English warning when `/v1/account` or `/v1/key`
- * reports `can_spend === false`, with direct staking and billing links.
+ * reports `can_spend === false`, with reason-appropriate next steps.
  */
 export function formatCanSpendWarning(summary: AccountInfoSummary): string | undefined {
   if (summary.billing.canSpend !== false) return undefined;
 
-  let reasonLine: string;
   switch (summary.billing.spendBlockedReason ?? "unknown") {
     case "no_stake": {
       const wallet = summary.staking?.wallet;
-      reasonLine = wallet
+      const reasonLine = wallet
         ? `Warning: This Aesoteric API key cannot run reviews yet — no $AIKEK is staked on ${wallet} and no billing method is active.`
         : "Warning: This Aesoteric API key cannot run reviews yet — no $AIKEK is staked on this account and no billing method is active.";
-      break;
+      return `${reasonLine}\nStake $AIKEK at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing before running your first review.`;
     }
     case "allowance_used":
-      reasonLine =
-        "Warning: This Aesoteric API key cannot run reviews right now — today's $AIKEK staking allowance is used up (resets at 00:00 UTC).";
-      break;
+      return [
+        "Warning: This Aesoteric API key cannot run reviews right now — today's $AIKEK staking allowance is used up (resets at 00:00 UTC).",
+        "Stake more $AIKEK at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing.",
+      ].join("\n");
+    case "stake_unavailable":
+      return [
+        "Warning: This Aesoteric API key cannot run reviews right now — staking allowance verification is temporarily unavailable and no active billing balance is on file.",
+        "Check your staking status at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing.",
+      ].join("\n");
     case "key_budget_exhausted":
-      reasonLine =
-        "Warning: This Aesoteric API key has reached its spend cap and cannot run reviews until its limit is raised at https://app.aesoteric.ai/keys.";
-      break;
+      return [
+        "Warning: This Aesoteric API key has reached its spend cap and cannot run reviews until its limit is raised.",
+        "Raise this key's spend limit or create a new key at https://app.aesoteric.ai/keys.",
+      ].join("\n");
     case "suspended":
-      reasonLine =
-        "Warning: This Aesoteric account is suspended and cannot run reviews until resolved.";
-      break;
+      return [
+        "Warning: This Aesoteric account is suspended and cannot run reviews until resolved.",
+        "Review your account status or contact support at https://app.aesoteric.ai/billing before running reviews.",
+      ].join("\n");
     case "monthly_budget_reached":
-      reasonLine =
-        "Warning: This Aesoteric account has reached its monthly spending budget and cannot run reviews right now.";
-      break;
+      return [
+        "Warning: This Aesoteric account has reached its monthly spending budget and cannot run reviews right now.",
+        "Raise your monthly spending budget at https://app.aesoteric.ai/billing or stake $AIKEK at https://app.aesoteric.ai/staking.",
+      ].join("\n");
     case "no_balance":
     default:
-      reasonLine =
-        "Warning: This Aesoteric API key cannot run reviews yet — no staked $AIKEK allowance or billing balance is available.";
-      break;
+      return [
+        "Warning: This Aesoteric API key cannot run reviews yet — no staked $AIKEK allowance or billing balance is available.",
+        "Stake $AIKEK at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing before running your first review.",
+      ].join("\n");
   }
-
-  const actionLine =
-    "Stake $AIKEK at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing before running your first review.";
-
-  return `${reasonLine}\n${actionLine}`;
 }
 
 export function buildInstallPrBody(options: {
@@ -580,7 +660,7 @@ function formatInstallUsage(): string {
     `  --level <mode>            Review depth: auto|quick|standard|deep|ultra (default: ${DEFAULT_INSTALL_LEVEL})`,
     `  --effort <lvl>            Reasoning effort: none|low|medium|high|xhigh|max (default: ${DEFAULT_INSTALL_EFFORT})`,
     `  --fail-on <sev|none>      Fail CI on findings >= critical|high|medium|low|info|none (default: ${DEFAULT_INSTALL_FAIL_ON})`,
-    `  --workflow-path <path>    Relative workflow path inside repo (default: ${DEFAULT_WORKFLOW_PATH})`,
+    `  --workflow-path <path>    Workflow file inside .github/workflows/ (default: ${DEFAULT_WORKFLOW_PATH})`,
     "  --force                   Overwrite existing workflow file without prompting",
     "  --dry-run                 Print planned steps and workflow YAML without touching disk, git, or GitHub",
     "  --yes, -y                 Non-interactive mode (accept defaults without prompting)",
@@ -666,11 +746,23 @@ export async function runInstallGitHubActionCommand(
   const fetchImpl = customDeps.fetchImpl ?? globalThis.fetch;
   const openBrowserImpl = customDeps.openBrowserImpl ?? openBrowser;
   const env = customDeps.env ?? process.env;
+  const childEnv = createSanitizedChildEnv(env);
   const platform = customDeps.platform ?? process.platform;
   const workDir = path.resolve(values.cwd ?? customDeps.cwd ?? process.cwd());
   const isTTY = customDeps.isTTY ?? Boolean(process.stdin.isTTY);
   const interactive = !values.yes && (Boolean(customDeps.promptImpl) || isTTY);
   const prompt = customDeps.promptImpl ?? defaultPrompt;
+
+  // Validate --cwd exists and is a directory upfront
+  let workDirStat: fs.Stats;
+  try {
+    workDirStat = fs.statSync(workDir);
+  } catch {
+    throw new Error(`Working directory does not exist: ${workDir}`);
+  }
+  if (!workDirStat.isDirectory()) {
+    throw new Error(`Working directory path is not a directory: ${workDir}`);
+  }
 
   if (values["api-key"] !== undefined && !values["api-key"].trim()) {
     throw new Error("Invalid --api-key: value must not be empty.");
@@ -693,7 +785,7 @@ export async function runInstallGitHubActionCommand(
   // Step 1 — Detect repository root & GitHub owner/repo
   const gitTop = await execCommand("git", ["rev-parse", "--show-toplevel"], {
     cwd: workDir,
-    env,
+    env: childEnv,
     abortSignal,
   });
   const isGitRepo = gitTop.exitCode === 0 && gitTop.stdout.trim().length > 0;
@@ -703,66 +795,152 @@ export async function runInstallGitHubActionCommand(
     throw new Error("--pr requires running inside a git repository.");
   }
 
-  let repoSlug: string;
-  if (values.repo !== undefined) {
-    repoSlug = validateGitHubRepoSlug(values.repo);
-  } else {
-    let detected: string | undefined;
-    if (isGitRepo) {
-      const originRes = await execCommand("git", ["remote", "get-url", "origin"], {
-        cwd: repoRoot,
-        env,
-        abortSignal,
-      });
-      if (originRes.exitCode === 0) {
-        detected = parseGitHubRemoteUrl(originRes.stdout.trim());
-      }
-    }
-    if (detected) {
-      repoSlug = detected;
-    } else if (interactive && !dryRun) {
-      const entered = await prompt("GitHub repository (owner/repo): ");
-      repoSlug = validateGitHubRepoSlug(entered);
-    } else {
-      throw new Error(
-        "Could not detect GitHub repository from git remote 'origin'. Pass --repo owner/repo.",
-      );
+  let originSlug: string | undefined;
+  if (isGitRepo) {
+    const originRes = await execCommand("git", ["remote", "get-url", "origin"], {
+      cwd: repoRoot,
+      env: childEnv,
+      abortSignal,
+    });
+    if (originRes.exitCode === 0) {
+      originSlug = parseGitHubRemoteUrl(originRes.stdout.trim());
     }
   }
 
-  // Validate workflow path safely inside repoRoot (including symlink confinement)
+  let repoSlug: string;
+  if (values.repo !== undefined) {
+    repoSlug = validateGitHubRepoSlug(values.repo);
+  } else if (originSlug) {
+    repoSlug = originSlug;
+  } else if (interactive && !dryRun) {
+    const entered = await prompt("GitHub repository (owner/repo): ");
+    repoSlug = validateGitHubRepoSlug(entered);
+  } else {
+    throw new Error(
+      "Could not detect GitHub repository from git remote 'origin'. Pass --repo owner/repo.",
+    );
+  }
+
+  const originMatchesRepo =
+    Boolean(originSlug) && originSlug!.toLowerCase() === repoSlug.toLowerCase();
+
+  // Validate workflow path safely inside repoRoot/.github/workflows/ (including symlink confinement)
   const { relativePath: workflowRelPath, absolutePath: workflowAbsPath } = resolveSafeWorkflowPath(
     repoRoot,
     values["workflow-path"] ?? DEFAULT_WORKFLOW_PATH,
   );
   const workflowExists = fs.existsSync(workflowAbsPath);
 
-  // Check git working tree status BEFORE modifying anything on disk
+  // Check git working tree status BEFORE modifying anything on disk (fail-closed)
   let initialGitStatusDirty = false;
+  let gitStatusCheckFailed = false;
   if (isGitRepo) {
     const statusRes = await execCommand("git", ["status", "--porcelain"], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
-    initialGitStatusDirty = statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0;
+    if (statusRes.exitCode !== 0) {
+      gitStatusCheckFailed = true;
+      initialGitStatusDirty = true;
+    } else {
+      initialGitStatusDirty = statusRes.stdout.trim().length > 0;
+    }
   }
 
-  if (values.pr && !dryRun && initialGitStatusDirty) {
-    throw new Error(
-      "Working tree has uncommitted changes. Commit or stash them before using --pr.",
+  // Helper to check gh auth + repo access once and cache the result
+  let cachedGhCheck: GhAccessCheck | undefined;
+  const checkGhAccess = async (redactKey = ""): Promise<GhAccessCheck> => {
+    if (cachedGhCheck) return cachedGhCheck;
+    const authStatus = await execCommand("gh", ["auth", "status"], {
+      cwd: repoRoot,
+      env: childEnv,
+      abortSignal,
+    });
+    if (authStatus.errorCode === "ENOENT") {
+      cachedGhCheck = {
+        ok: false,
+        notInstalled: true,
+        reason: "GitHub CLI (`gh`) is not installed (https://cli.github.com).",
+      };
+      return cachedGhCheck;
+    }
+    if (authStatus.exitCode !== 0) {
+      cachedGhCheck = {
+        ok: false,
+        notAuthenticated: true,
+        reason: "GitHub CLI (`gh`) is not authenticated. Run `gh auth login` first.",
+      };
+      return cachedGhCheck;
+    }
+    const repoCheck = await execCommand(
+      "gh",
+      ["repo", "view", repoSlug, "--json", "nameWithOwner"],
+      { cwd: repoRoot, env: childEnv, abortSignal },
     );
-  }
-  if (values.pr && !dryRun) {
-    const branchExists = await execCommand(
-      "git",
-      ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
-      { cwd: repoRoot, env, abortSignal },
-    );
-    if (branchExists.exitCode === 0) {
-      throw new Error(
-        `Branch '${branchName}' already exists. Pass --branch <name> to use a different branch.`,
+    if (repoCheck.exitCode !== 0) {
+      const safeErr = redactApiKey(repoCheck.stderr.trim() || "no repository access", redactKey);
+      cachedGhCheck = {
+        ok: false,
+        reason: `could not access ${repoSlug} with gh CLI (${safeErr}).`,
+      };
+      return cachedGhCheck;
+    }
+    cachedGhCheck = { ok: true };
+    return cachedGhCheck;
+  };
+
+  // Pre-flight checks BEFORE minting any one-time API key or writing files!
+  if (!dryRun) {
+    // 1. Overwrite guard runs before browser auth so declining/failing never orphans a minted key
+    if (workflowExists && !values.force) {
+      if (interactive) {
+        const answer = await prompt(
+          `Workflow file '${workflowRelPath}' already exists. Overwrite? [y/N] `,
+        );
+        if (!isAffirmative(answer, false)) {
+          out(`Kept existing ${workflowRelPath} unchanged.\n`);
+          return EXIT_OK;
+        }
+      } else {
+        throw new Error(
+          `Refusing to overwrite existing workflow file '${workflowRelPath}'. Pass --force to overwrite.`,
+        );
+      }
+    }
+
+    // 2. --pr prerequisites run before browser auth / writing files
+    if (values.pr) {
+      if (gitStatusCheckFailed) {
+        throw new Error(
+          "Cannot verify git working tree status (`git status` failed). Fix repository state before using --pr.",
+        );
+      }
+      if (initialGitStatusDirty) {
+        throw new Error(
+          "Working tree has uncommitted changes. Commit or stash them before using --pr.",
+        );
+      }
+      if (!originMatchesRepo) {
+        const originDetail = originSlug
+          ? `git remote 'origin' points to '${originSlug}' instead of '${repoSlug}'`
+          : `git remote 'origin' is missing or not a GitHub repository matching '${repoSlug}'`;
+        throw new Error(`Cannot use --pr: ${originDetail}.`);
+      }
+      const branchExists = await execCommand(
+        "git",
+        ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
+        { cwd: repoRoot, env: childEnv, abortSignal },
       );
+      if (branchExists.exitCode === 0) {
+        throw new Error(
+          `Branch '${branchName}' already exists. Pass --branch <name> to use a different branch.`,
+        );
+      }
+      const ghAccess = await checkGhAccess();
+      if (!ghAccess.ok) {
+        throw new Error(`Cannot create PR: ${ghAccess.reason}`);
+      }
     }
   }
 
@@ -778,6 +956,7 @@ export async function runInstallGitHubActionCommand(
   // Step 2 — Obtain & verify Aesoteric API key
   let apiKey: string | undefined;
   let apiKeySource: "flag" | "env" | "config" | "browser" | "none" = "none";
+  let mintedUnsavedKeyName: string | undefined;
 
   if (values["api-key"]) {
     errOut(
@@ -814,13 +993,29 @@ export async function runInstallGitHubActionCommand(
         "No Aesoteric API key configured. Set AESOTERIC_API_KEY, run 'aesoteric login --api-key <key>', or run interactively to sign in with your browser.",
       );
     } else {
+      // Never mint an unsaved dedicated key when it cannot be stored in GitHub Secrets
+      const willSaveMintedKey = !savedConfig.apiKey;
+      if (!willSaveMintedKey) {
+        if (skipSecret) {
+          throw new Error(
+            "Cannot mint a dedicated unsaved API key when --skip-secret or --no-gh is set while a saved CLI key already exists (the minted key would have nowhere to be saved). Remove --skip-secret/--no-gh or reuse your saved key.",
+          );
+        }
+        const ghAccess = await checkGhAccess();
+        if (!ghAccess.ok) {
+          throw new Error(
+            `Cannot mint a dedicated unsaved API key for ${repoSlug}: ${ghAccess.reason} Authenticate gh CLI first or reuse your saved key.`,
+          );
+        }
+      }
+
       const authResult = await runBrowserDeviceAuth({
         apiOrigin: endpoints.originBase,
         fetchImpl,
         stdout: out,
         stderr: errOut,
         platform,
-        env,
+        env: childEnv,
         openBrowserImpl,
         sleepImpl: customDeps.sleepImpl,
         nowImpl: customDeps.nowImpl,
@@ -835,7 +1030,7 @@ export async function runInstallGitHubActionCommand(
 
       // Persist to local CLI config only if no saved key existed yet so we do not
       // overwrite an existing personal key when the user explicitly minted a repo key.
-      if (!savedConfig.apiKey) {
+      if (willSaveMintedKey) {
         const savedPath = saveCliConfig(
           {
             apiKey,
@@ -844,6 +1039,8 @@ export async function runInstallGitHubActionCommand(
           values.config,
         );
         out(`Saved API key to ${savedPath} (mode 0600).\n`);
+      } else {
+        mintedUnsavedKeyName = authResult.keyName;
       }
     }
   }
@@ -851,12 +1048,21 @@ export async function runInstallGitHubActionCommand(
   // Verify the API key via GET /v1/account (with core /v1/key fallback)
   let accountInfo: AccountInfoResult | undefined;
   if (apiKey) {
-    accountInfo = await fetchAccountInfo({
-      apiKey,
-      baseUrl,
-      abortSignal,
-      fetchImpl,
-    });
+    try {
+      accountInfo = await fetchAccountInfo({
+        apiKey,
+        baseUrl,
+        abortSignal,
+        fetchImpl,
+      });
+    } catch (err) {
+      if (mintedUnsavedKeyName) {
+        errOut(
+          `Warning: Dedicated API key '${mintedUnsavedKeyName}' was minted in your browser before verification failed. Revoke it at https://app.aesoteric.ai/keys if unused.\n`,
+        );
+      }
+      throw err;
+    }
     out(`${formatVerifiedAccountLine(accountInfo)}\n`);
     const canSpendWarning = formatCanSpendWarning(accountInfo.summary);
     if (canSpendWarning) {
@@ -884,12 +1090,12 @@ export async function runInstallGitHubActionCommand(
         `[dry-run] Auth: No API key found — would start 1-click browser login at ${endpoints.originBase}/auth/cli/device and verify via ${endpoints.accountUrl}\n`,
       );
     } else {
-      out(`[dry-run] Auth: Using API key from ${apiKeySource} (verified via ${accountInfo?.endpoint ?? endpoints.accountUrl})\n`);
+      out(
+        `[dry-run] Auth: Using API key from ${apiKeySource} (verified via ${accountInfo?.endpoint ?? endpoints.accountUrl})\n`,
+      );
     }
     if (workflowExists && !values.force) {
-      out(
-        `[dry-run] Workflow: ${workflowRelPath} already exists (pass --force to overwrite)\n`,
-      );
+      out(`[dry-run] Workflow: ${workflowRelPath} already exists (pass --force to overwrite)\n`);
     } else {
       out(
         `[dry-run] Workflow: Would ${workflowExists ? "overwrite" : "create"} ${workflowRelPath}\n`,
@@ -911,91 +1117,45 @@ export async function runInstallGitHubActionCommand(
     return EXIT_OK;
   }
 
-  // Handle existing workflow file guard before writing
-  if (workflowExists && !values.force) {
-    if (interactive) {
-      const answer = await prompt(
-        `Workflow file '${workflowRelPath}' already exists. Overwrite? [y/N] `,
-      );
-      if (!isAffirmative(answer, false)) {
-        out(`Kept existing ${workflowRelPath} unchanged.\n`);
-        return EXIT_OK;
-      }
-    } else {
-      throw new Error(
-        `Refusing to overwrite existing workflow file '${workflowRelPath}'. Pass --force to overwrite.`,
-      );
-    }
-  }
-
-  // Re-verify symlink safety immediately prior to creating directories and writing
+  // Re-verify symlink safety immediately prior to creating directories and writing with O_NOFOLLOW
   const safeTarget = resolveSafeWorkflowPath(repoRoot, values["workflow-path"] ?? DEFAULT_WORKFLOW_PATH);
   fs.mkdirSync(path.dirname(safeTarget.absolutePath), { recursive: true });
-  fs.writeFileSync(safeTarget.absolutePath, workflowYaml, "utf8");
+  writeFileNoFollow(safeTarget.absolutePath, workflowYaml);
   out(`Wrote ${safeTarget.relativePath}\n`);
 
   // Step 4 — Set GitHub secret AESOTERIC_API_KEY via gh CLI (strictly via stdin) with clean fallback
-  let ghAuthedAndAccessible = false;
   let secretConfigured = false;
 
   if (skipSecret) {
     printManualSecretInstructions(out, repoSlug, "disabled via --skip-secret / --no-gh.");
   } else {
-    const authStatus = await execCommand("gh", ["auth", "status"], {
-      cwd: repoRoot,
-      env,
-      abortSignal,
-    });
-    if (authStatus.errorCode === "ENOENT") {
-      printManualSecretInstructions(
-        out,
-        repoSlug,
-        "GitHub CLI (`gh`) is not installed (https://cli.github.com).",
-      );
-    } else if (authStatus.exitCode !== 0) {
-      printManualSecretInstructions(
-        out,
-        repoSlug,
-        "GitHub CLI (`gh`) is not authenticated. Run `gh auth login` first.",
-      );
+    const ghAccess = await checkGhAccess(apiKey ?? "");
+    if (!ghAccess.ok) {
+      printManualSecretInstructions(out, repoSlug, ghAccess.reason ?? "gh CLI unavailable.");
     } else {
-      const repoCheck = await execCommand(
+      // Pipe secret STRICTLY over stdin — NEVER pass key in CLI arguments or child env!
+      const secretRes = await execCommand(
         "gh",
-        ["repo", "view", repoSlug, "--json", "nameWithOwner"],
-        { cwd: repoRoot, env, abortSignal },
+        ["secret", "set", "AESOTERIC_API_KEY", "--repo", repoSlug],
+        {
+          cwd: repoRoot,
+          env: childEnv,
+          stdin: apiKey,
+          abortSignal,
+        },
       );
-      if (repoCheck.exitCode !== 0) {
-        const safeErr = redactApiKey(repoCheck.stderr.trim() || "no repository access", apiKey ?? "");
-        printManualSecretInstructions(
-          out,
-          repoSlug,
-          `could not access ${repoSlug} with gh CLI (${safeErr}).`,
-        );
+      if (secretRes.exitCode === 0) {
+        secretConfigured = true;
+        out(`Set repository secret AESOTERIC_API_KEY on ${repoSlug}.\n`);
       } else {
-        ghAuthedAndAccessible = true;
-        // Pipe secret STRICTLY over stdin — NEVER pass key in CLI arguments!
-        const secretRes = await execCommand(
-          "gh",
-          ["secret", "set", "AESOTERIC_API_KEY", "--repo", repoSlug],
-          {
-            cwd: repoRoot,
-            env,
-            stdin: apiKey,
-            abortSignal,
-          },
+        const safeErr = redactApiKey(
+          secretRes.stderr.trim() || `exit code ${secretRes.exitCode}`,
+          apiKey ?? "",
         );
-        if (secretRes.exitCode === 0) {
-          secretConfigured = true;
-          out(`Set repository secret AESOTERIC_API_KEY on ${repoSlug}.\n`);
-        } else {
-          const safeErr = redactApiKey(
-            secretRes.stderr.trim() || `exit code ${secretRes.exitCode}`,
-            apiKey ?? "",
-          );
-          printManualSecretInstructions(
-            out,
-            repoSlug,
-            `gh secret set failed (${safeErr}).`,
+        printManualSecretInstructions(out, repoSlug, `gh secret set failed (${safeErr}).`);
+        if (mintedUnsavedKeyName) {
+          errOut(
+            `\nWarning: Dedicated API key '${mintedUnsavedKeyName}' was minted in your browser but could not be saved to GitHub Secrets. Revoke it at https://app.aesoteric.ai/keys if unused.\n`,
           );
         }
       }
@@ -1004,64 +1164,63 @@ export async function runInstallGitHubActionCommand(
 
   // Step 5 — Optional ready-to-merge PR (--pr or interactive prompt)
   let shouldCreatePr = values.pr ?? false;
-  if (!shouldCreatePr && interactive && isGitRepo && !noGh && !initialGitStatusDirty) {
-    if (!ghAuthedAndAccessible) {
-      const authStatus = await execCommand("gh", ["auth", "status"], {
-        cwd: repoRoot,
-        env,
-        abortSignal,
-      });
-      if (authStatus.exitCode === 0) {
-        const repoCheck = await execCommand(
-          "gh",
-          ["repo", "view", repoSlug, "--json", "nameWithOwner"],
-          { cwd: repoRoot, env, abortSignal },
+  if (
+    !shouldCreatePr &&
+    interactive &&
+    isGitRepo &&
+    !noGh &&
+    !initialGitStatusDirty &&
+    !gitStatusCheckFailed &&
+    originMatchesRepo
+  ) {
+    const branchExists = await execCommand(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
+      { cwd: repoRoot, env: childEnv, abortSignal },
+    );
+    if (branchExists.exitCode !== 0) {
+      const ghAccess = await checkGhAccess(apiKey ?? "");
+      if (ghAccess.ok) {
+        const prAnswer = await prompt(
+          `Create a ready-to-merge PR on branch '${branchName}'? [y/N] `,
         );
-        ghAuthedAndAccessible = repoCheck.exitCode === 0;
+        shouldCreatePr = isAffirmative(prAnswer, false);
       }
-    }
-    if (ghAuthedAndAccessible) {
-      const prAnswer = await prompt(
-        `Create a ready-to-merge PR on branch '${branchName}'? [y/N] `,
-      );
-      shouldCreatePr = isAffirmative(prAnswer, false);
     }
   }
 
   if (shouldCreatePr) {
-    if (!ghAuthedAndAccessible) {
-      // If --skip-secret was set alongside --pr, verify gh auth now
-      const authStatus = await execCommand("gh", ["auth", "status"], {
+    // Capture starting ref (branch name or detached commit SHA) before switching branches
+    let origRef: string | undefined;
+    const symRef = await execCommand("git", ["symbolic-ref", "--short", "HEAD"], {
+      cwd: repoRoot,
+      env: childEnv,
+      abortSignal,
+    });
+    if (symRef.exitCode === 0 && symRef.stdout.trim()) {
+      origRef = symRef.stdout.trim();
+    } else {
+      const headSha = await execCommand("git", ["rev-parse", "HEAD"], {
         cwd: repoRoot,
-        env,
+        env: childEnv,
         abortSignal,
       });
-      if (authStatus.errorCode === "ENOENT") {
-        throw new Error(
-          `Cannot create PR: GitHub CLI (\`gh\`) is not installed. Commit ${safeTarget.relativePath} manually.`,
-        );
-      }
-      if (authStatus.exitCode !== 0) {
-        throw new Error(
-          `Cannot create PR: GitHub CLI (\`gh\`) is not authenticated. Run \`gh auth login\` or commit ${safeTarget.relativePath} manually.`,
-        );
+      if (headSha.exitCode === 0 && headSha.stdout.trim()) {
+        origRef = headSha.stdout.trim();
       }
     }
 
-    const branchExists = await execCommand(
-      "git",
-      ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
-      { cwd: repoRoot, env, abortSignal },
-    );
-    if (branchExists.exitCode === 0) {
-      throw new Error(
-        `Branch '${branchName}' already exists. Pass --branch <name> to use a different branch.`,
-      );
-    }
+    const rollbackBranch = async () => {
+      await execCommand("git", ["reset"], { cwd: repoRoot, env: childEnv });
+      if (origRef) {
+        await execCommand("git", ["checkout", origRef], { cwd: repoRoot, env: childEnv });
+      }
+      await execCommand("git", ["branch", "-D", branchName], { cwd: repoRoot, env: childEnv });
+    };
 
     const checkoutRes = await execCommand("git", ["checkout", "-b", branchName], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
     if (checkoutRes.exitCode !== 0) {
@@ -1072,10 +1231,11 @@ export async function runInstallGitHubActionCommand(
 
     const addRes = await execCommand("git", ["add", "--", safeTarget.relativePath], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
     if (addRes.exitCode !== 0) {
+      await rollbackBranch();
       throw new Error(
         `Failed to stage '${safeTarget.relativePath}': ${redactApiKey(addRes.stderr.trim(), apiKey ?? "")}`,
       );
@@ -1083,10 +1243,11 @@ export async function runInstallGitHubActionCommand(
 
     const stagedDiff = await execCommand("git", ["diff", "--cached", "--quiet"], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
     if (stagedDiff.exitCode === 0) {
+      await rollbackBranch();
       out(
         `No changes to commit for ${safeTarget.relativePath} (already identical on HEAD). Skipping PR creation.\n`,
       );
@@ -1096,24 +1257,33 @@ export async function runInstallGitHubActionCommand(
     const commitTitle = "ci: add Aesoteric Code Review GitHub Action";
     const commitRes = await execCommand("git", ["commit", "-m", commitTitle], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
     if (commitRes.exitCode !== 0) {
+      await rollbackBranch();
       throw new Error(
         `Failed to commit '${safeTarget.relativePath}': ${redactApiKey(commitRes.stderr.trim(), apiKey ?? "")}`,
       );
     }
 
+    const encodedBranchPath = branchName.split("/").map(encodeURIComponent).join("/");
+    const compareUrl = `https://github.com/${repoSlug}/compare/${encodedBranchPath}?expand=1`;
+    const returnHint = origRef ? `\n  Return to previous ref: git checkout ${origRef}` : "";
+
     const pushRes = await execCommand("git", ["push", "-u", "origin", branchName], {
       cwd: repoRoot,
-      env,
+      env: childEnv,
       abortSignal,
     });
     if (pushRes.exitCode !== 0) {
-      throw new Error(
+      const recovery = [
         `Committed on branch '${branchName}', but git push failed: ${redactApiKey(pushRes.stderr.trim(), apiKey ?? "")}`,
-      );
+        "Recovery steps:",
+        `  Push manually:          git push -u origin ${branchName}`,
+        `  Open PR in browser:     ${compareUrl}${returnHint}`,
+      ].join("\n");
+      throw new Error(recovery);
     }
 
     const prBody = buildInstallPrBody({
@@ -1135,12 +1305,15 @@ export async function runInstallGitHubActionCommand(
         "--body",
         prBody,
       ],
-      { cwd: repoRoot, env, abortSignal },
+      { cwd: repoRoot, env: childEnv, abortSignal },
     );
     if (prRes.exitCode !== 0) {
-      throw new Error(
+      const recovery = [
         `Pushed branch '${branchName}', but \`gh pr create\` failed: ${redactApiKey(prRes.stderr.trim(), apiKey ?? "")}`,
-      );
+        "Recovery steps:",
+        `  Open PR in browser:     ${compareUrl}${returnHint}`,
+      ].join("\n");
+      throw new Error(recovery);
     }
 
     const prUrl = prRes.stdout.trim();

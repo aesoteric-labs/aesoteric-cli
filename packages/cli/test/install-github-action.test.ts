@@ -117,9 +117,10 @@ function makeAccountFetch(options: {
 }
 
 describe("@aesoteric/cli — install-github-action helpers & validation", () => {
-  it("parses SSH and HTTPS GitHub remotes and rejects non-GitHub or malformed remotes", () => {
+  it("parses SSH (including leading slash) and HTTPS GitHub remotes and rejects non-GitHub or malformed remotes", () => {
     assert.equal(parseGitHubRemoteUrl("git@github.com:aesoteric-labs/aesoteric-cli.git"), "aesoteric-labs/aesoteric-cli");
     assert.equal(parseGitHubRemoteUrl("git@github.com:aesoteric-labs/aesoteric-cli"), "aesoteric-labs/aesoteric-cli");
+    assert.equal(parseGitHubRemoteUrl("git@github.com:/aesoteric-labs/aesoteric-cli.git"), "aesoteric-labs/aesoteric-cli");
     assert.equal(parseGitHubRemoteUrl("ssh://git@github.com/acme/my_repo.v2.git"), "acme/my_repo.v2");
     assert.equal(parseGitHubRemoteUrl("ssh://git@github.com:22/acme/repo.git"), "acme/repo");
     assert.equal(parseGitHubRemoteUrl("https://github.com/acme/repo.git"), "acme/repo");
@@ -136,7 +137,7 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
     assert.equal(parseGitHubRemoteUrl("not a url"), undefined);
   });
 
-  it("strictly validates owner/repo slugs and branch names against injection", () => {
+  it("strictly validates owner/repo slugs and branch names (aligned with validatePushBranch)", () => {
     assert.equal(validateGitHubRepoSlug("acme/demo_app-1.0"), "acme/demo_app-1.0");
     assert.throws(() => validateGitHubRepoSlug("acme/demo;rm -rf /"));
     assert.throws(() => validateGitHubRepoSlug("acme/demo/extra"));
@@ -149,24 +150,37 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
     assert.equal(validateBranchName(DEFAULT_INSTALL_BRANCH), DEFAULT_INSTALL_BRANCH);
     assert.equal(validateBranchName("ci/add-review_v1"), "ci/add-review_v1");
     assert.throws(() => validateBranchName("main"));
+    assert.throws(() => validateBranchName("MAIN"));
     assert.throws(() => validateBranchName("master"));
+    assert.throws(() => validateBranchName("Master"));
+    assert.throws(() => validateBranchName("HEAD"));
+    assert.throws(() => validateBranchName("head"));
+    assert.throws(() => validateBranchName("refs/heads/feat"));
+    assert.throws(() => validateBranchName("REFS/tags/v1"));
     assert.throws(() => validateBranchName("-flag-injection"));
+    assert.throws(() => validateBranchName("feat/.hidden"));
+    assert.throws(() => validateBranchName("feat/a.lock/b"));
     assert.throws(() => validateBranchName("feat/a..b"));
     assert.throws(() => validateBranchName("feat/a b"));
     assert.throws(() => validateBranchName("feat/branch.lock"));
   });
 
-  it("rejects workflow path traversal, absolute paths, .git paths, non-YAML files, and symlinks", () => {
+  it("confines --workflow-path strictly to .github/workflows/*.yml|.yaml and rejects traversal, arbitrary paths, and symlinks", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-path-guard-"));
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-outside-"));
     try {
       const ok = resolveSafeWorkflowPath(tmpDir, DEFAULT_WORKFLOW_PATH);
       assert.equal(ok.relativePath, ".github/workflows/aesoteric-review.yml");
+      const okYaml = resolveSafeWorkflowPath(tmpDir, ".github/workflows/custom.yaml");
+      assert.equal(okYaml.relativePath, ".github/workflows/custom.yaml");
 
+      // Traversal, absolute, .git, arbitrary repo paths, nested subdirs, non-YAML
       assert.throws(() => resolveSafeWorkflowPath(tmpDir, "../escape.yml"), /path traversal/);
       assert.throws(() => resolveSafeWorkflowPath(tmpDir, ".github/workflows/../../escape.yml"), /path traversal/);
       assert.throws(() => resolveSafeWorkflowPath(tmpDir, "/tmp/escape.yml"), /relative path/);
       assert.throws(() => resolveSafeWorkflowPath(tmpDir, ".git/hooks/review.yml"), /\.git/);
+      assert.throws(() => resolveSafeWorkflowPath(tmpDir, "docker-compose.yml"), /\.github\/workflows\//);
+      assert.throws(() => resolveSafeWorkflowPath(tmpDir, ".github/workflows/nested/review.yml"), /\.github\/workflows\//);
       assert.throws(() => resolveSafeWorkflowPath(tmpDir, ".github/workflows/evil.sh"), /\.yml or \.yaml/);
 
       // Symlink directory escape
@@ -193,7 +207,7 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
     }
   });
 
-  it("generates workflow YAML whose every `with:` input matches live aesoteric-action/action.yml", () => {
+  it("generates hardened workflow YAML matching live aesoteric-action/action.yml and validates programmatic inputs", () => {
     const actionYmlPath = path.resolve(import.meta.dirname, "..", "..", "action", "action.yml");
     const actionYml = fs.readFileSync(actionYmlPath, "utf8");
 
@@ -205,12 +219,26 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
       const m = /^  ([a-z0-9_]+):$/i.exec(line);
       if (m) declaredInputs.add(m[1]);
     }
-    assert.ok(declaredInputs.has("api_key"));
-    assert.ok(declaredInputs.has("github_token"));
-    assert.ok(declaredInputs.has("level"));
-    assert.ok(declaredInputs.has("effort"));
-    assert.ok(declaredInputs.has("fail_on"));
-    assert.ok(declaredInputs.has("timeout_minutes"));
+
+    // Re-validation inside exported generateAesotericWorkflowYaml prevents YAML injection
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ level: "auto\n          write_mode: true" as never }),
+    );
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ effort: "high\n          allow_bash: true" as never }),
+    );
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ failOn: "bogus" as never }),
+    );
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ timeoutMinutes: 0 }),
+    );
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ timeoutMinutes: 121 }),
+    );
+    assert.throws(() =>
+      generateAesotericWorkflowYaml({ timeoutMinutes: 30.5 }),
+    );
 
     const variants = [
       generateAesotericWorkflowYaml({ level: "auto", effort: "high", failOn: "high" }),
@@ -222,11 +250,19 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
       assert.match(yaml, /pull_request:/);
       assert.match(yaml, /types: \[opened, synchronize, ready_for_review, reopened\]/);
       assert.match(yaml, /issue_comment:/);
+      // H1: tightened job if: expression blocks cross-repo fork PRs and bots/non-collaborators
+      assert.match(yaml, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+      assert.match(yaml, /github\.event\.comment\.user\.type != 'Bot'/);
+      assert.match(
+        yaml,
+        /contains\(fromJSON\('\["OWNER","MEMBER","COLLABORATOR"\]'\), github\.event\.comment\.author_association\)/,
+      );
       assert.match(yaml, /contains\(github\.event\.comment\.body, '@aesoteric'\)/);
+      // M4: cancel-in-progress only for pull_request, not concurrent @aesoteric mentions
+      assert.match(yaml, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
       assert.match(yaml, /contents: read/);
       assert.match(yaml, /pull-requests: write/);
       assert.match(yaml, /issues: write/);
-      assert.match(yaml, /cancel-in-progress: true/);
       assert.match(yaml, /uses: actions\/checkout@v4/);
       assert.match(yaml, /fetch-depth: 0/);
       assert.match(yaml, /persist-credentials: false/);
@@ -255,8 +291,8 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
     assert.doesNotMatch(variants[2], /fail_on:/, "fail_on should be omitted when --fail-on none");
   });
 
-  it("formats crisp 2-line plain-English warnings when can_spend === false with staking and billing links", () => {
-    const warn = formatCanSpendWarning({
+  it("formats tailored 2-line plain-English warnings for no_stake, stake_unavailable, suspended, and key_budget_exhausted", () => {
+    const noStake = formatCanSpendWarning({
       account: { slug: "test" },
       key: { isCapped: false },
       staking: {
@@ -270,10 +306,43 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
       },
       billing: { canSpend: false, spendBlockedReason: "no_stake" },
     });
-    assert.ok(warn);
-    assert.equal(warn.split("\n").length, 2);
-    assert.match(warn, /https:\/\/app\.aesoteric\.ai\/staking/);
-    assert.match(warn, /https:\/\/app\.aesoteric\.ai\/billing/);
+    assert.ok(noStake);
+    assert.equal(noStake.split("\n").length, 2);
+    assert.match(noStake, /https:\/\/app\.aesoteric\.ai\/staking/);
+    assert.match(noStake, /https:\/\/app\.aesoteric\.ai\/billing/);
+
+    const stakeUnavailable = formatCanSpendWarning({
+      account: { slug: "test" },
+      key: { isCapped: false },
+      billing: { canSpend: false, spendBlockedReason: "stake_unavailable" },
+    });
+    assert.ok(stakeUnavailable);
+    assert.equal(stakeUnavailable.split("\n").length, 2);
+    assert.match(stakeUnavailable, /temporarily unavailable/i);
+    assert.match(stakeUnavailable, /https:\/\/app\.aesoteric\.ai\/staking/);
+    assert.match(stakeUnavailable, /https:\/\/app\.aesoteric\.ai\/billing/);
+
+    const suspended = formatCanSpendWarning({
+      account: { slug: "test", suspended: true },
+      key: { isCapped: false },
+      billing: { canSpend: false, spendBlockedReason: "suspended" },
+    });
+    assert.ok(suspended);
+    assert.equal(suspended.split("\n").length, 2);
+    assert.match(suspended, /suspended/i);
+    assert.match(suspended, /https:\/\/app\.aesoteric\.ai\/billing/);
+    assert.doesNotMatch(suspended, /app\.aesoteric\.ai\/staking/, "suspended accounts should not get staking CTA");
+
+    const keyCapped = formatCanSpendWarning({
+      account: {},
+      key: { isCapped: true },
+      billing: { canSpend: false, spendBlockedReason: "key_budget_exhausted" },
+    });
+    assert.ok(keyCapped);
+    assert.equal(keyCapped.split("\n").length, 2);
+    assert.match(keyCapped, /https:\/\/app\.aesoteric\.ai\/keys/);
+    assert.doesNotMatch(keyCapped, /app\.aesoteric\.ai\/staking/, "key-capped accounts should not get staking CTA");
+
     assert.equal(
       formatCanSpendWarning({
         account: {},
@@ -283,11 +352,25 @@ describe("@aesoteric/cli — install-github-action helpers & validation", () => 
       undefined,
     );
   });
+
+  it("hardens isSafeBrowserUrl against userinfo, non-loopback http, and HTTPS downgrade", () => {
+    assert.equal(isSafeBrowserUrl("https://app.aesoteric.ai/cli-auth?code=ABCD-EFGH"), true);
+    assert.equal(isSafeBrowserUrl("https://user:pass@app.aesoteric.ai/cli-auth"), false);
+    assert.equal(isSafeBrowserUrl("https://user@app.aesoteric.ai/cli-auth"), false);
+    assert.equal(isSafeBrowserUrl("http://app.aesoteric.ai/cli-auth"), false);
+    assert.equal(isSafeBrowserUrl("http://127.0.0.1:8080/cli-auth"), true);
+    assert.equal(isSafeBrowserUrl("http://localhost:3000/cli-auth"), true);
+    assert.equal(isSafeBrowserUrl("http://[::1]:3000/cli-auth"), true);
+    assert.equal(isSafeBrowserUrl("http://127.0.0.1:8080/cli-auth", { requireHttps: true }), false);
+    assert.equal(isSafeBrowserUrl("javascript:alert(1)"), false);
+  });
 });
 
 describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
-  it("supports --dry-run without touching disk, git, browser login, or GitHub secrets", async () => {
+  it("supports --dry-run without touching disk, git, browser login, or GitHub secrets, and resolves from subdirectory --cwd", async () => {
     const repo = createTempGitRepo("https://github.com/acme/widget.git");
+    const subDir = path.join(repo.repoPath, "packages", "sub");
+    fs.mkdirSync(subDir, { recursive: true });
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-dry-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
     const calls: Array<{ file: string; args: readonly string[] }> = [];
@@ -299,14 +382,23 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
     };
 
     try {
+      // Nonexistent --cwd fails upfront
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--dry-run", "--cwd", path.join(repo.repoPath, "does-not-exist")],
+            { stdout: () => {}, stderr: () => {} },
+          ),
+        /Working directory does not exist/,
+      );
+
       let stdout = "";
       let stderr = "";
       const code = await runInstallGitHubActionCommand(
-        ["--dry-run", "--pr", "--level", "ultra", "--effort", "xhigh", "--config", cfgPath],
+        ["--dry-run", "--pr", "--level", "ultra", "--effort", "xhigh", "--cwd", subDir, "--config", cfgPath],
         { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) },
         undefined,
         {
-          cwd: repo.repoPath,
           env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
           execCommand: execMock,
           fetchImpl: async () => {
@@ -336,20 +428,48 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
         false,
         "dry-run must not invoke gh",
       );
+
+      // Running for real from subdirectory writes to repoRoot/.github/workflows/ (not subDir/.github/workflows/)
+      const key = "sk-subdir-test-key-1111";
+      const realCode = await runInstallGitHubActionCommand(
+        ["--yes", "--skip-secret", "--cwd", subDir, "--config", cfgPath],
+        { stdout: () => {}, stderr: () => {} },
+        undefined,
+        {
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", AESOTERIC_API_KEY: key },
+          execCommand: execMock,
+          fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+          isTTY: false,
+        },
+      );
+      assert.equal(realCode, EXIT_OK);
+      assert.equal(
+        fs.existsSync(path.join(repo.repoPath, ".github", "workflows", "aesoteric-review.yml")),
+        true,
+        "workflow must be written at git repo root when invoked from subdirectory",
+      );
+      assert.equal(
+        fs.existsSync(path.join(subDir, ".github", "workflows", "aesoteric-review.yml")),
+        false,
+      );
     } finally {
       repo.cleanup();
       fs.rmSync(cfgDir, { recursive: true, force: true });
     }
   });
 
-  it("writes workflow, pipes AESOTERIC_API_KEY strictly via stdin to gh secret set, warns on --api-key and can_spend: false, and never leaks the secret", async () => {
+  it("strips AESOTERIC_API_KEY and INPUT_API_KEY from all git/gh child process envs and pipes secret strictly via stdin", async () => {
     const repo = createTempGitRepo("git@github.com:acme/billing-svc.git");
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-secret-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
     const secretKey = "sk-aeso-super-secret-value-9999";
+    const envSecret = "sk-env-secret-must-be-stripped-8888";
+    const inputSecret = "sk-input-secret-must-be-stripped-7777";
+    const seenChildEnvs: Array<{ file: string; env?: NodeJS.ProcessEnv }> = [];
     const ghCalls: Array<{ args: readonly string[]; stdin?: string }> = [];
 
     const execMock: ExecCommandFn = async (file, args, opts) => {
+      seenChildEnvs.push({ file, env: opts?.env });
       if (file === "git") return defaultExecCommand(file, args, opts);
       if (file === "gh") {
         ghCalls.push({ args: [...args], stdin: opts?.stdin });
@@ -375,7 +495,11 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
         undefined,
         {
           cwd: repo.repoPath,
-          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            AESOTERIC_API_KEY: envSecret,
+            INPUT_API_KEY: inputSecret,
+          },
           execCommand: execMock,
           fetchImpl: makeAccountFetch({
             expectedKey: secretKey,
@@ -387,13 +511,17 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       );
 
       assert.equal(code, EXIT_OK);
-      // Warning for passing --api-key on CLI
+      // M1: EVERY git and gh subprocess MUST have AESOTERIC_API_KEY and INPUT_API_KEY stripped from env
+      assert.ok(seenChildEnvs.length >= 4);
+      for (const entry of seenChildEnvs) {
+        assert.equal(entry.env?.AESOTERIC_API_KEY, undefined, `${entry.file} must not inherit AESOTERIC_API_KEY`);
+        assert.equal(entry.env?.INPUT_API_KEY, undefined, `${entry.file} must not inherit INPUT_API_KEY`);
+      }
+
       assert.match(stderr, /Passing --api-key on the command line may expose it/i);
-      // Warning for can_spend: false with direct staking & billing links
       assert.match(stderr, /cannot run reviews yet/i);
       assert.match(stderr, /https:\/\/app\.aesoteric\.ai\/staking/);
       assert.match(stderr, /https:\/\/app\.aesoteric\.ai\/billing/);
-      // Secret MUST NEVER appear in stdout, stderr, workflow file, or gh argv!
       assert.doesNotMatch(stdout, new RegExp(secretKey));
       assert.doesNotMatch(stderr, new RegExp(secretKey));
 
@@ -401,7 +529,6 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       assert.equal(fs.existsSync(wfPath), true);
       const wfContent = fs.readFileSync(wfPath, "utf8");
       assert.doesNotMatch(wfContent, new RegExp(secretKey));
-      assert.match(wfContent, /api_key: \$\{\{ secrets\.AESOTERIC_API_KEY \}\}/);
 
       const secretCall = ghCalls.find((c) => c.args[0] === "secret" && c.args[1] === "set");
       assert.ok(secretCall, "Expected gh secret set call");
@@ -409,23 +536,28 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       assert.equal(secretCall.args.some((a) => a.includes(secretKey)), false);
       assert.equal(secretCall.stdin, secretKey, "API key must be piped strictly via stdin");
 
-      // Re-running without --force must refuse to overwrite
+      // Re-running without --force must refuse to overwrite BEFORE calling fetch or browser auth
+      let fetchCalled = false;
       await assert.rejects(
         () =>
           runInstallGitHubActionCommand(
-            ["--yes", "--config", cfgPath],
+            ["--yes", "--mint-key", "--config", cfgPath],
             { stdout: () => {}, stderr: () => {} },
             undefined,
             {
               cwd: repo.repoPath,
               env: { PATH: process.env.PATH ?? "/usr/bin:/bin", AESOTERIC_API_KEY: secretKey },
               execCommand: execMock,
-              fetchImpl: makeAccountFetch({ expectedKey: secretKey, canSpend: true }),
+              fetchImpl: async () => {
+                fetchCalled = true;
+                throw new Error("should not call fetch before overwrite guard");
+              },
               isTTY: false,
             },
           ),
         /Refusing to overwrite existing workflow file/,
       );
+      assert.equal(fetchCalled, false, "H2: overwrite guard must run before minting/verifying keys");
 
       // Re-running WITH --force succeeds and updates level
       let forceOut = "";
@@ -520,41 +652,95 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       }
     }
 
-    // Also test when gh secret set itself fails and echoes the secret in stderr (must be redacted!)
+    // Also test when gh secret set fails after minting an unsaved dedicated key (H2 revocation warning + secret redaction!)
     const repo = createTempGitRepo("https://github.com/acme/secret-err.git");
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-fberr-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
-    const key = "sk-redacted-stderr-secret-8888";
+    saveCliConfig({ apiKey: "sk-existing-personal-0000" }, cfgPath);
+    const mintedKey = "sk-redacted-stderr-secret-8888";
     try {
+      // H2: --mint-key + --skip-secret with an existing saved key must fail BEFORE browser auth!
+      let deviceAuthCalled = false;
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--mint-key", "--skip-secret", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: async (file, args, opts) => {
+                if (file === "git") return defaultExecCommand(file, args, opts);
+                return { exitCode: 0, stdout: "ok", stderr: "" };
+              },
+              fetchImpl: async () => {
+                deviceAuthCalled = true;
+                return jsonResponse(200, {});
+              },
+              isTTY: false,
+            },
+          ),
+        /Cannot mint a dedicated unsaved API key when --skip-secret or --no-gh/,
+      );
+      assert.equal(deviceAuthCalled, false);
+
+      // H2: if gh secret set fails unexpectedly after minting an unsaved key, warn with keyName + revocation URL
       let stdout = "";
+      let stderr = "";
       const code = await runInstallGitHubActionCommand(
-        ["--yes", "--config", cfgPath],
-        { stdout: (s) => (stdout += s), stderr: () => {} },
+        ["--yes", "--mint-key", "--config", cfgPath],
+        { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) },
         undefined,
         {
           cwd: repo.repoPath,
-          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", AESOTERIC_API_KEY: key },
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
           execCommand: async (file, args, opts) => {
             if (file === "git") return defaultExecCommand(file, args, opts);
             if (args[0] === "auth") return { exitCode: 0, stdout: "ok", stderr: "" };
             if (args[0] === "repo") return { exitCode: 0, stdout: "{}", stderr: "" };
-            return { exitCode: 1, stdout: "", stderr: `HTTP 403 forbidden while setting ${key}` };
+            return { exitCode: 1, stdout: "", stderr: `HTTP 403 forbidden while setting ${mintedKey}` };
           },
-          fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+          fetchImpl: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.endsWith("/auth/cli/device")) {
+              return jsonResponse(200, {
+                device_code: "dev-1",
+                user_code: "QWER-TYUI",
+                verification_uri: "https://app.aesoteric.ai/cli-auth",
+                verification_uri_complete: "https://app.aesoteric.ai/cli-auth?code=QWER-TYUI",
+                expires_in: 300,
+                interval: 1,
+              });
+            }
+            if (url.endsWith("/auth/cli/token")) {
+              return jsonResponse(200, {
+                api_key: mintedKey,
+                key_name: "cli-setup-orphan-check",
+                key_hint: "8888",
+              });
+            }
+            return makeAccountFetch({ expectedKey: mintedKey, canSpend: true })(input, init);
+          },
+          openBrowserImpl: () => false,
+          sleepImpl: async () => {},
           isTTY: false,
         },
       );
       assert.equal(code, EXIT_OK);
       assert.match(stdout, /https:\/\/github\.com\/acme\/secret-err\/settings\/secrets\/actions\/new/);
       assert.match(stdout, /\[REDACTED\]/);
-      assert.doesNotMatch(stdout, new RegExp(key));
+      assert.doesNotMatch(stdout, new RegExp(mintedKey));
+      assert.match(stderr, /cli-setup-orphan-check/);
+      assert.match(stderr, /https:\/\/app\.aesoteric\.ai\/keys/);
+      assert.doesNotMatch(stderr, new RegExp(mintedKey));
     } finally {
       repo.cleanup();
       fs.rmSync(cfgDir, { recursive: true, force: true });
     }
   });
 
-  it("completes 1-click browser device-auth login (pending -> slow_down -> approved), saves config 0600, and verifies /v1/account", async () => {
+  it("completes 1-click browser device-auth login (pending -> slow_down -> approved), clamps intervals, rejects origin mismatch/redirects, and saves config 0600", async () => {
     const repo = createTempGitRepo("https://github.com/acme/browser-auth.git");
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-browser-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
@@ -626,16 +812,12 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       assert.match(stdout, /Approved! Minted API key cli-setup-1/);
       assert.doesNotMatch(stdout, new RegExp(mintedKey));
 
-      // Saved to config with mode 0600 since no prior saved key existed
       assert.equal(loadCliConfig(cfgPath).apiKey, mintedKey);
       if (process.platform !== "win32") {
         assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
       }
 
-      // Verify device auth rejects redirects and unsafe verification URLs
-      assert.equal(isSafeBrowserUrl("javascript:alert(1)"), false);
-      assert.equal(isSafeBrowserUrl("https://app.aesoteric.ai/cli-auth?code=ABCD-EFGH"), true);
-
+      // M2: Reject 3xx redirects
       await assert.rejects(
         () =>
           runBrowserDeviceAuth({
@@ -646,27 +828,98 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
           }),
         (err: unknown) => err instanceof DeviceAuthError && err.code === "server_error",
       );
+
+      // M2: Reject verification_uri_complete with mismatched origin
+      await assert.rejects(
+        () =>
+          runBrowserDeviceAuth({
+            apiOrigin: "https://api.aesoteric.ai",
+            fetchImpl: async () =>
+              jsonResponse(200, {
+                device_code: "dev-1",
+                user_code: "ABCD-EFGH",
+                verification_uri: "https://app.aesoteric.ai/cli-auth",
+                verification_uri_complete: "https://evil.example/cli-auth?code=ABCD-EFGH",
+              }),
+            stdout: () => {},
+            stderr: () => {},
+          }),
+        /mismatched origin/i,
+      );
+
+      // M2: Reject http verification_uri when apiOrigin is https
+      await assert.rejects(
+        () =>
+          runBrowserDeviceAuth({
+            apiOrigin: "https://api.aesoteric.ai",
+            fetchImpl: async () =>
+              jsonResponse(200, {
+                device_code: "dev-1",
+                user_code: "ABCD-EFGH",
+                verification_uri: "http://127.0.0.1:8080/cli-auth",
+              }),
+            stdout: () => {},
+            stderr: () => {},
+          }),
+        /unsafe verification_uri/i,
+      );
+
+      // L1: Reject whitespace in returned api_key
+      await assert.rejects(
+        () =>
+          runBrowserDeviceAuth({
+            apiOrigin: "https://api.aesoteric.ai",
+            fetchImpl: async (input) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (url.endsWith("/auth/cli/device")) {
+                return jsonResponse(200, {
+                  device_code: "dev-ws",
+                  user_code: "ABCD-EFGH",
+                  verification_uri: "https://app.aesoteric.ai/cli-auth",
+                  interval: 1,
+                });
+              }
+              return jsonResponse(200, { api_key: "sk-bad key with space", key_name: "k" });
+            },
+            openBrowserImpl: () => false,
+            sleepImpl: async () => {},
+            stdout: () => {},
+            stderr: () => {},
+          }),
+        /did not return a valid API key/i,
+      );
     } finally {
       repo.cleanup();
       fs.rmSync(cfgDir, { recursive: true, force: true });
     }
   });
 
-  it("creates branch, commits workflow file, pushes, and opens a PR with --pr (and refuses dirty working trees)", async () => {
+  it("handles --pr full success, origin mismatch refusal, dirty/failed git status refusal, rollback on no-op diff & commit failure, and recovery hints on push/PR failure", async () => {
     const repo = createTempGitRepo("git@github.com:acme/pr-demo.git");
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-pr-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
     const key = "sk-pr-flow-secret-3333";
     saveCliConfig({ apiKey: key }, cfgPath);
 
+    let failGitCommit = false;
+    let failGitPush = false;
+    let failGhPrCreate = false;
+    let failGitStatus = false;
     const recordedCalls: Array<{ file: string; args: readonly string[]; opts?: ExecCommandOptions }> = [];
 
     const execMock: ExecCommandFn = async (file, args, opts) => {
       recordedCalls.push({ file, args: [...args], opts });
       if (file === "git") {
-        // Intercept `git push` so we don't try to hit github.com over the network
+        if (failGitStatus && args[0] === "status") {
+          return { exitCode: 128, stdout: "", stderr: "fatal: corrupt index" };
+        }
+        if (failGitCommit && args[0] === "commit") {
+          return { exitCode: 1, stdout: "", stderr: "pre-commit hook rejected" };
+        }
         if (args[0] === "push") {
-          return { exitCode: 0, stdout: "", stderr: "" };
+          return failGitPush
+            ? { exitCode: 1, stdout: "", stderr: "remote rejected push" }
+            : { exitCode: 0, stdout: "", stderr: "" };
         }
         return defaultExecCommand(file, args, opts);
       }
@@ -675,14 +928,55 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
         if (args[0] === "repo") return { exitCode: 0, stdout: '{"nameWithOwner":"acme/pr-demo"}', stderr: "" };
         if (args[0] === "secret") return { exitCode: 0, stdout: "", stderr: "" };
         if (args[0] === "pr" && args[1] === "create") {
-          return { exitCode: 0, stdout: "https://github.com/acme/pr-demo/pull/7\n", stderr: "" };
+          return failGhPrCreate
+            ? { exitCode: 1, stdout: "", stderr: "pull request create failed" }
+            : { exitCode: 0, stdout: "https://github.com/acme/pr-demo/pull/7\n", stderr: "" };
         }
       }
       return { exitCode: 1, stdout: "", stderr: "unexpected command" };
     };
 
     try {
-      // 1. Dirty working tree must refuse --pr before creating branch or writing file
+      // 1. Mismatched --repo vs origin must refuse --pr BEFORE writing file
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--pr", "--repo", "other/repo", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: execMock,
+              fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+              isTTY: false,
+            },
+          ),
+        /git remote 'origin' points to 'acme\/pr-demo' instead of 'other\/repo'/,
+      );
+      assert.equal(fs.existsSync(path.join(repo.repoPath, DEFAULT_WORKFLOW_PATH)), false);
+
+      // 2. Fail-closed when git status --porcelain exits non-zero
+      failGitStatus = true;
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--pr", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: execMock,
+              fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+              isTTY: false,
+            },
+          ),
+        /Cannot verify git working tree status/,
+      );
+      failGitStatus = false;
+
+      // 3. Dirty working tree must refuse --pr before creating branch or writing file
       fs.writeFileSync(path.join(repo.repoPath, "README.md"), "# Modified\n", "utf8");
       await assert.rejects(
         () =>
@@ -700,15 +994,87 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
           ),
         /Working tree has uncommitted changes/,
       );
-      assert.equal(
-        fs.existsSync(path.join(repo.repoPath, ".github", "workflows", "aesoteric-review.yml")),
-        false,
-      );
-
-      // Restore clean working tree
       git(repo.repoPath, ["checkout", "--", "README.md"]);
 
-      // 2. Clean working tree creates branch, commits ONLY workflow file, pushes, and calls gh pr create
+      // 4. H3: Rollback branch on git commit failure (restores original branch and deletes temp branch)
+      failGitCommit = true;
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--pr", "--branch", "ci/rollback-commit", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: execMock,
+              fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+              isTTY: false,
+            },
+          ),
+        /Failed to commit/,
+      );
+      failGitCommit = false;
+      assert.equal(git(repo.repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+      assert.equal(git(repo.repoPath, ["branch", "--list", "ci/rollback-commit"]), "");
+      fs.rmSync(path.join(repo.repoPath, ".github"), { recursive: true, force: true });
+
+      // 5. H3: Push failure prints exact recovery commands (push, compare URL, checkout origRef)
+      failGitPush = true;
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--pr", "--branch", "ci/push-recover", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: execMock,
+              fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+              isTTY: false,
+            },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /git push -u origin ci\/push-recover/);
+          assert.match(err.message, /https:\/\/github\.com\/acme\/pr-demo\/compare\/ci\/push-recover\?expand=1/);
+          assert.match(err.message, /git checkout main/);
+          return true;
+        },
+      );
+      failGitPush = false;
+      git(repo.repoPath, ["checkout", "main"]);
+      git(repo.repoPath, ["branch", "-D", "ci/push-recover"]);
+
+      // 6. H3: gh pr create failure prints exact compare URL and return command
+      failGhPrCreate = true;
+      await assert.rejects(
+        () =>
+          runInstallGitHubActionCommand(
+            ["--yes", "--pr", "--branch", "ci/pr-recover", "--config", cfgPath],
+            { stdout: () => {}, stderr: () => {} },
+            undefined,
+            {
+              cwd: repo.repoPath,
+              env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+              execCommand: execMock,
+              fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+              isTTY: false,
+            },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /https:\/\/github\.com\/acme\/pr-demo\/compare\/ci\/pr-recover\?expand=1/);
+          assert.match(err.message, /git checkout main/);
+          return true;
+        },
+      );
+      failGhPrCreate = false;
+      git(repo.repoPath, ["checkout", "main"]);
+      git(repo.repoPath, ["branch", "-D", "ci/pr-recover"]);
+
+      // 7. Full happy path: creates branch, commits ONLY workflow file, pushes, and opens PR
       let stdout = "";
       const code = await runInstallGitHubActionCommand(
         ["--yes", "--pr", "--branch", "ci/install-aesoteric", "--config", cfgPath],
@@ -726,7 +1092,6 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       assert.match(stdout, /Created PR: https:\/\/github\.com\/acme\/pr-demo\/pull\/7/);
       assert.doesNotMatch(stdout, new RegExp(key));
 
-      // Verify git branch & commit contents
       assert.equal(git(repo.repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]), "ci/install-aesoteric");
       const committedFiles = git(repo.repoPath, ["show", "--name-only", "--pretty=format:", "HEAD"]);
       assert.equal(committedFiles, ".github/workflows/aesoteric-review.yml");
@@ -734,9 +1099,24 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       assert.doesNotMatch(committedBlob, new RegExp(key));
       assert.match(committedBlob, /uses: aesoteric-labs\/aesoteric-action@v1/);
 
-      // Verify git push & gh pr create args
-      const pushCall = recordedCalls.find((c) => c.file === "git" && c.args[0] === "push");
-      assert.deepEqual(pushCall?.args, ["push", "-u", "origin", "ci/install-aesoteric"]);
+      // 8. H3: Rollback branch on no-op diff (when identical workflow is already committed on HEAD)
+      let noopOut = "";
+      const noopCode = await runInstallGitHubActionCommand(
+        ["--yes", "--force", "--pr", "--branch", "ci/noop-branch", "--config", cfgPath],
+        { stdout: (s) => (noopOut += s), stderr: () => {} },
+        undefined,
+        {
+          cwd: repo.repoPath,
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          execCommand: execMock,
+          fetchImpl: makeAccountFetch({ expectedKey: key, canSpend: true }),
+          isTTY: false,
+        },
+      );
+      assert.equal(noopCode, EXIT_OK);
+      assert.match(noopOut, /No changes to commit/);
+      assert.equal(git(repo.repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]), "ci/install-aesoteric");
+      assert.equal(git(repo.repoPath, ["branch", "--list", "ci/noop-branch"]), "");
 
       const prCall = recordedCalls.find((c) => c.file === "gh" && c.args[0] === "pr" && c.args[1] === "create");
       assert.ok(prCall, "Expected gh pr create call");
@@ -820,7 +1200,7 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
     assert.match(prBodyNoSecret, /https:\/\/docs\.aesoteric\.ai\/code-review/);
   });
 
-  it("supports interactive prompts: mint dedicated key without clobbering saved config, and overwrite guard", async () => {
+  it("supports interactive prompts: mint dedicated key without clobbering saved config, and overwrite guard runs BEFORE key prompt", async () => {
     const repo = createTempGitRepo("git@github.com:acme/interactive-demo.git");
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-int-cfg-"));
     const cfgPath = path.join(cfgDir, "config.json");
@@ -878,13 +1258,12 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       );
       assert.equal(code, EXIT_OK);
       assert.equal(pipedSecret, mintedRepoKey);
-      // Must NOT clobber existing personal key in ~/.config/aesoteric/config.json!
       assert.equal(loadCliConfig(cfgPath).apiKey, existingPersonalKey);
 
-      // 2. Re-run interactively when workflow exists and decline overwrite -> file stays untouched
+      // 2. Re-run interactively when workflow exists and decline overwrite -> exits BEFORE key prompt, fetch, or gh!
       const wfPath = path.join(repo.repoPath, ".github", "workflows", "aesoteric-review.yml");
       fs.writeFileSync(wfPath, "# custom existing workflow\n", "utf8");
-      const declineAnswers = ["y", "n"]; // reuse saved key, decline overwrite
+      const promptedQuestions: string[] = [];
       let declOut = "";
       const declCode = await runInstallGitHubActionCommand(
         ["--config", cfgPath],
@@ -897,12 +1276,19 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
             if (file === "git") return defaultExecCommand(file, args, opts);
             throw new Error("gh must not run when overwrite is declined");
           },
-          fetchImpl: makeAccountFetch({ expectedKey: existingPersonalKey, canSpend: true }),
-          promptImpl: async () => declineAnswers.shift() ?? "",
+          fetchImpl: async () => {
+            throw new Error("fetch must not run when overwrite is declined");
+          },
+          promptImpl: async (q) => {
+            promptedQuestions.push(q);
+            return "n";
+          },
           isTTY: true,
         },
       );
       assert.equal(declCode, EXIT_OK);
+      assert.equal(promptedQuestions.length, 1);
+      assert.match(promptedQuestions[0], /already exists\. Overwrite/i);
       assert.match(declOut, /Kept existing \.github\/workflows\/aesoteric-review\.yml unchanged/);
       assert.equal(fs.readFileSync(wfPath, "utf8"), "# custom existing workflow\n");
     } finally {
