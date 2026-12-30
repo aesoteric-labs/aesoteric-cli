@@ -679,7 +679,7 @@ function printManualSecretInstructions(out: (s: string) => void, repoSlug: strin
   out(`  2. CLI:     gh secret set AESOTERIC_API_KEY --repo ${repoSlug}\n`);
 }
 
-function formatVerifiedAccountLine(result: AccountInfoResult): string {
+export function formatVerifiedAccountLine(result: AccountInfoResult): string {
   const { summary } = result;
   const parts: string[] = [];
   if (summary.account.slug) parts.push(`account=${summary.account.slug}`);

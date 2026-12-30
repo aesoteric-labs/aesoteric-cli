@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import {
+  AccountInfoError,
   DEFAULT_AESOTERIC_BASE_URL,
   DEFAULT_AESOTERIC_MODEL,
   DEFAULT_EFFORT,
@@ -37,7 +38,9 @@ import {
   generateThreatModel,
   hasFindingsAtOrAboveSeverity,
   isFindingSeverity,
+  redactApiKey,
   remediateFindings,
+  resolveAccountEndpoints,
   runAesotericReview,
   runAgentWorkflow,
   runReviewWorkflow,
@@ -54,9 +57,14 @@ import {
   type SimpleJsonSchema,
   type WriteTargetKind,
 } from "@aesoteric/core";
+import { openBrowser, runBrowserDeviceAuth, type OpenBrowserOptions } from "../auth/device-auth.js";
 import { loadCliConfig, resolveEffectiveSettings, saveCliConfig } from "../config/index.js";
 import { EXIT_ERROR, EXIT_FAIL_ON, EXIT_OK, EXIT_SIGINT } from "../exit-codes.js";
-import { runInstallGitHubActionCommand } from "./install-github-action.js";
+import {
+  formatCanSpendWarning,
+  formatVerifiedAccountLine,
+  runInstallGitHubActionCommand,
+} from "./install-github-action.js";
 
 export type CliSubcommand =
   | "login"
@@ -180,7 +188,7 @@ export function formatUnifiedHelp(): string {
     "  aesoteric <command> [options]",
     "",
     "Commands:",
-    "  login                              Configure API key, base URL, and defaults (~/.config/aesoteric/config.json)",
+    "  login                              Sign in via 1-click browser login or save API key (~/.config/aesoteric/config.json)",
     "  account [--json] [--api-key <key>] [--base-url <url>]",
     "                                     Inspect active account, bound staking wallet, daily allowance, and billing status",
     "  whoami                             Alias for account",
@@ -266,8 +274,51 @@ function reviewUsage(): string {
   ].join("\n");
 }
 
-async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
+export interface LoginCommandDeps {
+  fetchImpl?: typeof fetch;
+  openBrowserImpl?: (url: string, options?: OpenBrowserOptions) => Promise<boolean> | boolean;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  nowImpl?: () => number;
+  isTTY?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  accountCheckTimeoutMs?: number;
+}
+
+function createSanitizedBrowserEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  delete sanitized.AESOTERIC_API_KEY;
+  delete sanitized.INPUT_API_KEY;
+  return sanitized;
+}
+
+function formatLoginUsage(): string {
+  return [
+    "Usage: aesoteric login [options]",
+    "       aesoteric login --api-key <key> [--base-url <url>] [--model <id>] [--effort <lvl>]",
+    "       aesoteric login --show",
+    "",
+    "Options:",
+    "  --browser             Open browser for 1-click device-code login (default in interactive TTY when no API key is given)",
+    "  --no-browser          Disable browser login (require --api-key, AESOTERIC_API_KEY, or config flags)",
+    "  --api-key <key>       Save an existing Aesoteric API key directly",
+    `  --base-url <url>      API base URL (default: ${DEFAULT_AESOTERIC_BASE_URL})`,
+    `  --model <id>          Default model ID (default: ${DEFAULT_AESOTERIC_MODEL})`,
+    `  --effort <lvl>        Default reasoning effort: none|low|medium|high|xhigh|max (default: ${DEFAULT_EFFORT})`,
+    "  --config <path>       Custom config file path (default: ~/.config/aesoteric/config.json)",
+    "  --show                Print saved configuration (API key masked)",
+    "  --help, -h            Show this help",
+  ].join("\n");
+}
+
+export async function runLoginCommand(
+  args: string[],
+  io: CliIo = {},
+  abortSignal?: AbortSignal,
+  customDeps: Partial<LoginCommandDeps> = {},
+): Promise<number> {
   const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const errOut = io.stderr ?? ((s: string) => process.stderr.write(s));
   const { values } = parseArgs({
     args,
     options: {
@@ -276,6 +327,8 @@ async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
       model: { type: "string" },
       effort: { type: "string" },
       config: { type: "string" },
+      browser: { type: "boolean", default: false },
+      "no-browser": { type: "boolean", default: false },
       show: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -283,12 +336,7 @@ async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
   });
 
   if (values.help) {
-    out(
-      [
-        "Usage: aesoteric login --api-key <key> [--base-url <url>] [--model <id>] [--effort <lvl>]",
-        "       aesoteric login --show",
-      ].join("\n") + "\n",
-    );
+    out(formatLoginUsage() + "\n");
     return EXIT_OK;
   }
 
@@ -302,21 +350,167 @@ async function runLoginCommand(args: string[], io: CliIo): Promise<number> {
     return EXIT_OK;
   }
 
-  const apiKey = values["api-key"]?.trim() || process.env.AESOTERIC_API_KEY?.trim();
-  if (!apiKey && !values["base-url"] && !values.model && !values.effort) {
-    throw new Error("Provide --api-key <key> (or set AESOTERIC_API_KEY) to save credentials.");
+  if (values.browser && values["no-browser"]) {
+    throw new Error("Cannot combine --browser and --no-browser.");
+  }
+  if (values["api-key"] !== undefined && !values["api-key"].trim()) {
+    throw new Error("Invalid --api-key: value must not be empty.");
+  }
+  if (values["base-url"] !== undefined && !values["base-url"].trim()) {
+    throw new Error("Invalid --base-url: value must not be empty.");
+  }
+  if (values.model !== undefined && !values.model.trim()) {
+    throw new Error("Invalid --model: value must not be empty.");
+  }
+  if (values.browser && values["api-key"]) {
+    throw new Error(
+      "Cannot combine --browser and --api-key. Use --browser for 1-click browser login or --api-key to save an existing key.",
+    );
+  }
+
+  const parsedEffort =
+    values.effort !== undefined ? parseEffort(values.effort, DEFAULT_EFFORT) : undefined;
+  const trimmedBaseUrl = values["base-url"]?.trim();
+  if (trimmedBaseUrl) {
+    resolveAccountEndpoints(trimmedBaseUrl);
+  }
+
+  const env = customDeps.env ?? process.env;
+  const platform = customDeps.platform ?? process.platform;
+  const fetchImpl = customDeps.fetchImpl ?? globalThis.fetch;
+  const openBrowserImpl = customDeps.openBrowserImpl ?? openBrowser;
+  const isTTY = customDeps.isTTY ?? Boolean(process.stdin.isTTY);
+
+  const flagApiKey = values["api-key"]?.trim();
+  const envApiKey = env.AESOTERIC_API_KEY?.trim();
+  const directApiKey = flagApiKey || envApiKey;
+  const hasConfigUpdates = Boolean(trimmedBaseUrl || values.model?.trim() || parsedEffort);
+
+  const existingConfig = loadCliConfig(values.config);
+  const effectiveBaseUrl =
+    trimmedBaseUrl ||
+    env.AESOTERIC_BASE_URL?.trim() ||
+    existingConfig.baseUrl ||
+    DEFAULT_AESOTERIC_BASE_URL;
+
+  const shouldUseBrowser =
+    !values["no-browser"] && (values.browser || (!directApiKey && isTTY));
+
+  if (shouldUseBrowser) {
+    const endpoints = resolveAccountEndpoints(effectiveBaseUrl);
+    const authResult = await runBrowserDeviceAuth({
+      apiOrigin: endpoints.originBase,
+      fetchImpl,
+      stdout: out,
+      stderr: errOut,
+      platform,
+      env: createSanitizedBrowserEnv(env),
+      openBrowserImpl,
+      sleepImpl: customDeps.sleepImpl,
+      nowImpl: customDeps.nowImpl,
+      signal: abortSignal,
+      clientLabel: "aesoteric-cli",
+      commandHint: "aesoteric login",
+    });
+
+    const savedPath = saveCliConfig(
+      {
+        apiKey: authResult.apiKey,
+        ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+        ...(values.model?.trim() ? { model: values.model.trim() } : {}),
+        ...(parsedEffort ? { effort: parsedEffort } : {}),
+      },
+      values.config,
+    );
+    out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+
+    try {
+      const accountInfo = await fetchAccountInfo({
+        apiKey: authResult.apiKey,
+        baseUrl: effectiveBaseUrl,
+        abortSignal,
+        fetchImpl,
+        ...(customDeps.accountCheckTimeoutMs !== undefined
+          ? { timeoutMs: customDeps.accountCheckTimeoutMs }
+          : {}),
+      });
+      out(`${formatVerifiedAccountLine(accountInfo)}\n`);
+      const canSpendWarning = formatCanSpendWarning(accountInfo.summary);
+      if (canSpendWarning) {
+        errOut(`\n${canSpendWarning}\n`);
+      }
+    } catch (err) {
+      if (abortSignal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      errOut(
+        `Warning: Saved minted API key, but account verification failed (${redactApiKey(msg, authResult.apiKey)}). Run \`aesoteric account\` to check status.\n`,
+      );
+    }
+
+    return EXIT_OK;
+  }
+
+  if (!directApiKey) {
+    if (values["no-browser"] && hasConfigUpdates) {
+      const savedPath = saveCliConfig(
+        {
+          ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+          ...(values.model?.trim() ? { model: values.model.trim() } : {}),
+          ...(parsedEffort ? { effort: parsedEffort } : {}),
+        },
+        values.config,
+      );
+      out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+      return EXIT_OK;
+    }
+    if (values["no-browser"]) {
+      throw new Error(
+        "Browser login disabled (--no-browser). Provide --api-key <key>, set AESOTERIC_API_KEY, or re-run without --no-browser for 1-click browser login.",
+      );
+    }
+    throw new Error(
+      "Non-interactive terminal detected. Provide --api-key <key>, set AESOTERIC_API_KEY, or pass --browser to start 1-click browser login.",
+    );
   }
 
   const savedPath = saveCliConfig(
     {
-      ...(apiKey ? { apiKey } : {}),
-      ...(values["base-url"] ? { baseUrl: values["base-url"] } : {}),
-      ...(values.model ? { model: values.model } : {}),
-      ...(values.effort ? { effort: parseEffort(values.effort, DEFAULT_EFFORT) } : {}),
+      apiKey: directApiKey,
+      ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+      ...(values.model?.trim() ? { model: values.model.trim() } : {}),
+      ...(parsedEffort ? { effort: parsedEffort } : {}),
     },
     values.config,
   );
   out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+
+  try {
+    const accountInfo = await fetchAccountInfo({
+      apiKey: directApiKey,
+      baseUrl: effectiveBaseUrl,
+      abortSignal,
+      fetchImpl,
+      timeoutMs: customDeps.accountCheckTimeoutMs ?? 5_000,
+    });
+    out(`${formatVerifiedAccountLine(accountInfo)}\n`);
+    const canSpendWarning = formatCanSpendWarning(accountInfo.summary);
+    if (canSpendWarning) {
+      errOut(`\n${canSpendWarning}\n`);
+    }
+  } catch (err) {
+    if (abortSignal?.aborted) throw err;
+    if (err instanceof AccountInfoError && err.code === "unauthorized") {
+      errOut(
+        "Warning: Saved API key could not be verified (invalid or revoked API key). Manage keys at https://app.aesoteric.ai/keys or run `aesoteric account`.\n",
+      );
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      errOut(
+        `Note: Saved API key locally; could not verify account status (${redactApiKey(msg, directApiKey)}). Run \`aesoteric account\` later to check.\n`,
+      );
+    }
+  }
+
   return EXIT_OK;
 }
 
@@ -1307,7 +1501,7 @@ async function runSecuritySubcommand(
 
 export async function runCli(
   argv: string[] = process.argv.slice(2),
-  options?: { abortSignal?: AbortSignal; io?: CliIo },
+  options?: { abortSignal?: AbortSignal; io?: CliIo; loginDeps?: Partial<LoginCommandDeps> },
 ): Promise<number> {
   const io: CliIo = options?.io ?? {};
   const errOut = io.stderr ?? ((s: string) => process.stderr.write(s));
@@ -1330,7 +1524,9 @@ export async function runCli(
   process.on("SIGTERM", onSignal);
 
   try {
-    if (subcommand === "login") return await runLoginCommand(rest, io);
+    if (subcommand === "login") {
+      return await runLoginCommand(rest, io, combinedSignal, options?.loginDeps);
+    }
     if (subcommand === "account" || subcommand === "whoami") {
       return await runAccountCommand(rest, io, combinedSignal);
     }

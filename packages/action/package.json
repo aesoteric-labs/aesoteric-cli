@@ -1,9 +1,13 @@
 {
   "name": "@aesoteric/action",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "description": "Open-source GitHub Action wrapper for Aesoteric multi-agent code review and GitHub automation (review, agent, @aesoteric tag modes) built on @aesoteric/core",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://docs.aesoteric.ai/code-review",
+  "bugs": {
+    "url": "https://github.com/aesoteric-labs/aesoteric-cli/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -32,6 +36,6 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@aesoteric/core": "1.1.0"
+    "@aesoteric/core": "1.3.0"
   }
 }
