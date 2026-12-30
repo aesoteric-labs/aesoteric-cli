@@ -7,7 +7,7 @@ Open-source multi-agent code review, automation, and Daybreak security engine (`
 | Package | Description |
 |---|---|
 | [`@aesoteric/core`](./packages/core) | Shared engine: `RunStateStore` (`LocalSqliteStore`), `AgentRuntime`, `ContextSource`, hardened `DockerSandboxRunner`, canonical `Finding` + SARIF 2.1.0 + formatters, `WriteAuthorization` actor gate, and composable `review` / `agent` / `security` workflows. |
-| [`@aesoteric/cli`](./packages/cli) | Local developer & CI CLI (`aesoteric`): `login`, `account` (`whoami`), `review`, `ultrareview`, `agent`, `fix`, and `security <threat-model\|scan\|validate\|remediate\|triage-alert>`. |
+| [`@aesoteric/cli`](./packages/cli) | Local developer & CI CLI (`aesoteric`): `login`, `account` (`whoami`), `install-github-action` (`install-action`), `review`, `ultrareview`, `agent`, `fix`, and `security <threat-model\|scan\|validate\|remediate\|triage-alert>`. |
 | [`@aesoteric/action`](./packages/action) | Self-contained `node24` GitHub Action (`aesoteric-action@v1`): PR code review (inline + sticky comments, SARIF, `fail_on`), structured `agent` automation, and interactive `@aesoteric` `tag` mode. |
 | [`@aesoteric/integrations`](./packages/integrations) | Thin skills/rules for Pi, Claude Code, OpenCode, and Cursor invoking `aesoteric review --agent`. |
 
@@ -37,6 +37,10 @@ aesoteric login --api-key "$AESOTERIC_API_KEY"
 # Inspect active account, bound staking wallet, daily allowance, and billing status
 aesoteric account          # alias: aesoteric whoami
 aesoteric account --json   # structured JSON output (never prints raw API key)
+
+# 1-click GitHub Action installer (generates workflow, sets AESOTERIC_API_KEY via gh, optional --pr)
+aesoteric install-github-action           # alias: aesoteric install-action
+aesoteric install-github-action --dry-run # preview planned actions and workflow YAML without touching disk/GitHub
 
 # Review uncommitted local changes
 aesoteric review --uncommitted
