@@ -285,6 +285,16 @@ export interface LoginCommandDeps {
   accountCheckTimeoutMs?: number;
 }
 
+const UNSAFE_API_KEY_CHARS = /[\s\x00-\x1f\x7f]/;
+
+function assertValidApiKeyValue(apiKey: string, sourceLabel: string): void {
+  if (UNSAFE_API_KEY_CHARS.test(apiKey)) {
+    throw new Error(
+      `Invalid ${sourceLabel}: API key must not contain whitespace or control characters.`,
+    );
+  }
+}
+
 function createSanitizedBrowserEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = { ...env };
   delete sanitized.AESOTERIC_API_KEY;
@@ -382,11 +392,30 @@ export async function runLoginCommand(
   const isTTY = customDeps.isTTY ?? Boolean(process.stdin.isTTY);
 
   const flagApiKey = values["api-key"]?.trim();
+  if (flagApiKey) {
+    assertValidApiKeyValue(flagApiKey, "--api-key");
+  }
   const envApiKey = env.AESOTERIC_API_KEY?.trim();
-  const directApiKey = flagApiKey || envApiKey;
   const hasConfigUpdates = Boolean(trimmedBaseUrl || values.model?.trim() || parsedEffort);
-
   const existingConfig = loadCliConfig(values.config);
+
+  // When an API key is already saved and the user passes only config-update flags
+  // (without --browser or --api-key), update those settings directly without
+  // re-running browser auth or clobbering the saved key with AESOTERIC_API_KEY env.
+  if (!values.browser && !flagApiKey && hasConfigUpdates && existingConfig.apiKey) {
+    const savedPath = saveCliConfig(
+      {
+        ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+        ...(values.model?.trim() ? { model: values.model.trim() } : {}),
+        ...(parsedEffort ? { effort: parsedEffort } : {}),
+      },
+      values.config,
+    );
+    out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
+    return EXIT_OK;
+  }
+
+  const directApiKey = flagApiKey || envApiKey;
   const effectiveBaseUrl =
     trimmedBaseUrl ||
     env.AESOTERIC_BASE_URL?.trim() ||
@@ -422,6 +451,9 @@ export async function runLoginCommand(
       },
       values.config,
     );
+    if (existingConfig.apiKey && existingConfig.apiKey !== authResult.apiKey) {
+      out(`Replaced existing saved API key (...${existingConfig.apiKey.slice(-4)}).\n`);
+    }
     out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
 
     try {
@@ -473,6 +505,11 @@ export async function runLoginCommand(
     );
   }
 
+  if (!flagApiKey && envApiKey) {
+    assertValidApiKeyValue(envApiKey, "AESOTERIC_API_KEY");
+    out("Using AESOTERIC_API_KEY from environment (pass --browser for 1-click browser login).\n");
+  }
+
   const savedPath = saveCliConfig(
     {
       apiKey: directApiKey,
@@ -482,6 +519,9 @@ export async function runLoginCommand(
     },
     values.config,
   );
+  if (existingConfig.apiKey && existingConfig.apiKey !== directApiKey) {
+    out(`Replaced existing saved API key (...${existingConfig.apiKey.slice(-4)}).\n`);
+  }
   out(`Saved Aesoteric configuration to ${savedPath} (mode 0600).\n`);
 
   try {

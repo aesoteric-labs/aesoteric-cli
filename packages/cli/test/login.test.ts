@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -8,8 +10,10 @@ import {
   EXIT_ERROR,
   EXIT_OK,
   loadCliConfig,
+  openBrowser,
   runCli,
   runLoginCommand,
+  saveCliConfig,
   type LoginCommandDeps,
 } from "../src/index.js";
 
@@ -430,19 +434,260 @@ describe("@aesoteric/cli — `aesoteric login` 1-click browser auth & non-intera
       assert.match(stderr1, /https:\/\/app\.aesoteric\.ai\/billing/);
       assert.doesNotMatch(stdout1 + stderr1, new RegExp(directKey));
 
-      // 2. AESOTERIC_API_KEY env with 401 still saves config (EXIT_OK) and prints redacted warning
+      // 2. AESOTERIC_API_KEY env with 401 still saves config (EXIT_OK), prints env & overwrite notices, and prints redacted warning
       let stdout2 = "";
       let stderr2 = "";
-      const code2 = await runCli(["login", "--base-url", srv.baseUrl, "--config", cfgPath], {
+      const code2 = await runCli(["login", "--config", cfgPath], {
         io: { stdout: (s) => (stdout2 += s), stderr: (s) => (stderr2 += s) },
         loginDeps: { isTTY: false, env: { AESOTERIC_API_KEY: envKey } },
       });
       assert.equal(code2, EXIT_OK);
       assert.equal(srv.deviceBodies.length, 0);
       assert.equal(loadCliConfig(cfgPath).apiKey, envKey);
+      assert.match(stdout2, /Using AESOTERIC_API_KEY from environment \(pass --browser for 1-click browser login\)\./);
+      assert.match(stdout2, /Replaced existing saved API key \(\.\.\.0000\)\./);
       assert.match(stdout2, /mode 0600/);
       assert.match(stderr2, /could not be verified/i);
       assert.doesNotMatch(stdout2 + stderr2, new RegExp(envKey));
+      assert.doesNotMatch(stdout2 + stderr2, new RegExp(directKey));
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles config-only updates in TTY without browser or env overwrite, prints overwrite notices, rejects malformed keys, and handles offline --api-key saves", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-login-updates-"));
+    const cfgPath = path.join(tmpDir, "config.json");
+    const savedKey = "sk-saved-original-key-11112222";
+    const envKey = "sk-env-should-not-overwrite-9999";
+    const offlineKey = "sk-offline-secret-key-44445555";
+    let fetchCalls = 0;
+
+    try {
+      saveCliConfig({ apiKey: savedKey, model: "old-model" }, cfgPath);
+
+      // 1. Config-only update in TTY when existing key is saved: no browser, no env overwrite, no network
+      let cfgStdout = "";
+      let cfgStderr = "";
+      const rcCfg = await runCli(
+        ["login", "--model", "new-model", "--effort", "medium", "--config", cfgPath],
+        {
+          io: { stdout: (s) => (cfgStdout += s), stderr: (s) => (cfgStderr += s) },
+          loginDeps: {
+            isTTY: true,
+            env: { AESOTERIC_API_KEY: envKey },
+            fetchImpl: (async () => {
+              fetchCalls += 1;
+              throw new Error("Should not call fetch on config-only update");
+            }) as typeof fetch,
+          },
+        },
+      );
+      assert.equal(rcCfg, EXIT_OK);
+      assert.equal(fetchCalls, 0);
+      assert.equal(cfgStderr, "");
+      assert.match(cfgStdout, /mode 0600/);
+      assert.doesNotMatch(cfgStdout, /Using AESOTERIC_API_KEY/);
+      assert.doesNotMatch(cfgStdout, /Replaced existing saved API key/);
+      const updated = loadCliConfig(cfgPath);
+      assert.equal(updated.apiKey, savedKey);
+      assert.equal(updated.model, "new-model");
+      assert.equal(updated.effort, "medium");
+
+      // 2. Rejects whitespace / control characters in --api-key and AESOTERIC_API_KEY before saveCliConfig
+      for (const badKey of ["sk-has space", "sk-has\nnewline", "sk-has\x07bell", "sk-has\ttab"]) {
+        let badFlagErr = "";
+        assert.equal(
+          await runCli(["login", "--api-key", badKey, "--config", cfgPath], {
+            io: { stdout: () => {}, stderr: (s) => (badFlagErr += s) },
+            loginDeps: { isTTY: false, env: {} },
+          }),
+          EXIT_ERROR,
+        );
+        assert.match(badFlagErr, /Invalid --api-key: API key must not contain whitespace or control characters/);
+
+        let badEnvErr = "";
+        assert.equal(
+          await runCli(["login", "--config", cfgPath], {
+            io: { stdout: () => {}, stderr: (s) => (badEnvErr += s) },
+            loginDeps: { isTTY: false, env: { AESOTERIC_API_KEY: badKey } },
+          }),
+          EXIT_ERROR,
+        );
+        assert.match(badEnvErr, /Invalid AESOTERIC_API_KEY: API key must not contain whitespace or control characters/);
+      }
+      assert.equal(loadCliConfig(cfgPath).apiKey, savedKey);
+
+      // 3. Offline --api-key save replaces existing key, prints overwrite notice, exits OK, and scrubs key from network error
+      let offStdout = "";
+      let offStderr = "";
+      const rcOff = await runCli(
+        ["login", "--api-key", offlineKey, "--config", cfgPath],
+        {
+          io: { stdout: (s) => (offStdout += s), stderr: (s) => (offStderr += s) },
+          loginDeps: {
+            isTTY: false,
+            env: {},
+            fetchImpl: (async () => {
+              throw new Error(`ENETUNREACH while sending ${offlineKey}`);
+            }) as typeof fetch,
+          },
+        },
+      );
+      assert.equal(rcOff, EXIT_OK);
+      assert.equal(loadCliConfig(cfgPath).apiKey, offlineKey);
+      assert.match(offStdout, /Replaced existing saved API key \(\.\.\.2222\)\./);
+      assert.match(offStderr, /could not verify account status/i);
+      assert.doesNotMatch(offStdout + offStderr, new RegExp(offlineKey));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prints accurate 2-line warnings for stake_unavailable, suspended, and allowance_used, and prints overwrite notice on browser login", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-login-reasons-"));
+    const cfgPath = path.join(tmpDir, "config.json");
+    const prevKey = "sk-previous-saved-key-7777";
+    const mintedKey = "sk-new-browser-key-8888";
+
+    const cases: Array<{ reason: string; expectedPatterns: RegExp[] }> = [
+      {
+        reason: "stake_unavailable",
+        expectedPatterns: [
+          /temporarily unavailable/i,
+          /https:\/\/app\.aesoteric\.ai\/staking/,
+          /https:\/\/app\.aesoteric\.ai\/billing/,
+        ],
+      },
+      {
+        reason: "suspended",
+        expectedPatterns: [/suspended/i, /https:\/\/app\.aesoteric\.ai\/billing/],
+      },
+      {
+        reason: "allowance_used",
+        expectedPatterns: [
+          /resets at 00:00 UTC/i,
+          /https:\/\/app\.aesoteric\.ai\/staking/,
+          /https:\/\/app\.aesoteric\.ai\/billing/,
+        ],
+      },
+    ];
+
+    try {
+      for (const tc of cases) {
+        saveCliConfig({ apiKey: prevKey }, cfgPath);
+        const srv = await startMockLoginServer({
+          mintedKey,
+          accountHandler: (_req, res) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                data: {
+                  account: {
+                    slug: "reason-user",
+                    type: "wallet",
+                    suspended: tc.reason === "suspended",
+                    is_free_tier: true,
+                  },
+                  key: { label: "aesoteric-cli", key_hint: "8888" },
+                  billing: {
+                    can_spend: false,
+                    spend_blocked_reason: tc.reason,
+                    remaining_usd: 0,
+                    credit_usd: 0,
+                    pay_as_you_go: false,
+                  },
+                },
+              }),
+            );
+          },
+        });
+
+        try {
+          let stdout = "";
+          let stderr = "";
+          const rc = await runCli(
+            ["login", "--browser", "--base-url", srv.baseUrl, "--config", cfgPath],
+            {
+              io: { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) },
+              loginDeps: {
+                isTTY: true,
+                env: {},
+                openBrowserImpl: async () => true,
+                sleepImpl: async () => {},
+              },
+            },
+          );
+          assert.equal(rc, EXIT_OK);
+          assert.match(stdout, /Replaced existing saved API key \(\.\.\.7777\)\./);
+          assert.equal(stderr.trim().split("\n").length, 2, `Expected 2-line warning for ${tc.reason}, got: ${stderr}`);
+          for (const pat of tc.expectedPatterns) {
+            assert.match(stderr, pat, `Expected ${pat} for ${tc.reason}`);
+          }
+        } finally {
+          await srv.close();
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes sanitized env into child_process spawn options in real openBrowser() across linux, darwin, and win32", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-login-openbrowser-"));
+    const cfgPath = path.join(tmpDir, "config.json");
+    const secretEnvKey = "sk-must-not-reach-browser-spawn-1234";
+    const srv = await startMockLoginServer({ mintedKey: "sk-minted-ok-5678" });
+
+    try {
+      for (const platform of ["linux", "darwin", "win32"] as const) {
+        let capturedSpawnOpts: SpawnOptions | undefined;
+        let capturedCmd: string | undefined;
+
+        const fakeSpawn = (
+          cmd: string,
+          _args: readonly string[],
+          opts: SpawnOptions,
+        ): ChildProcess => {
+          capturedCmd = cmd;
+          capturedSpawnOpts = opts;
+          const emitter = new EventEmitter() as ChildProcess;
+          emitter.unref = () => emitter;
+          queueMicrotask(() => emitter.emit("spawn"));
+          return emitter;
+        };
+
+        const rc = await runCli(
+          ["login", "--browser", "--base-url", srv.baseUrl, "--config", cfgPath],
+          {
+            io: { stdout: () => {}, stderr: () => {} },
+            loginDeps: {
+              isTTY: true,
+              platform,
+              env: {
+                PATH: process.env.PATH ?? "",
+                DISPLAY: ":0",
+                AESOTERIC_API_KEY: secretEnvKey,
+                INPUT_API_KEY: secretEnvKey,
+              },
+              openBrowserImpl: (url, opts) =>
+                openBrowser(url, { ...opts, spawnImpl: fakeSpawn }),
+              sleepImpl: async () => {},
+            },
+          },
+        );
+
+        assert.equal(rc, EXIT_OK);
+        assert.equal(
+          capturedCmd,
+          platform === "darwin" ? "open" : platform === "win32" ? "cmd" : "xdg-open",
+        );
+        assert.ok(capturedSpawnOpts?.env, `Expected explicit env in spawnOpts on ${platform}`);
+        assert.equal(capturedSpawnOpts?.env?.AESOTERIC_API_KEY, undefined);
+        assert.equal(capturedSpawnOpts?.env?.INPUT_API_KEY, undefined);
+        assert.equal(capturedSpawnOpts?.env?.DISPLAY, ":0");
+      }
     } finally {
       await srv.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

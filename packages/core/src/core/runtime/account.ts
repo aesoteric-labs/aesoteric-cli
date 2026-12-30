@@ -11,6 +11,7 @@ export type SpendBlockedReason =
   | "key_budget_exhausted"
   | "no_stake"
   | "allowance_used"
+  | "stake_unavailable"
   | "monthly_budget_reached"
   | "no_balance";
 export type AccountInfoErrorCode =
@@ -481,6 +482,8 @@ export function formatCannotSpendGuidance(summary: AccountInfoSummary): string |
         : `No AIKEK staked on this account (1 staked AIKEK = ${rateUsd}/day). Sign in at https://app.aesoteric.ai with your staking wallet (or link it under Account) and create a key there.`;
     case "allowance_used":
       return "Today's staking allowance is used up (resets 00:00 UTC). Stake more AIKEK or add a card at https://app.aesoteric.ai/billing.";
+    case "stake_unavailable":
+      return "Staking allowance verification is temporarily unavailable and no active billing balance is on file. Check your staking status at https://app.aesoteric.ai/staking or add a billing method at https://app.aesoteric.ai/billing.";
     case "key_budget_exhausted":
       return "This key reached its spend limit. Raise the limit or create a new key at https://app.aesoteric.ai/keys.";
     case "suspended":

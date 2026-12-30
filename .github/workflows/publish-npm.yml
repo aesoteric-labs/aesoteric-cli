@@ -1,8 +1,22 @@
 name: Publish npm packages
 
 # Publishes @aesoteric/core and @aesoteric/cli to npm via OIDC Trusted Publishing
-# with public provenance attestations (no NPM_TOKEN secret required; Node 26 ships
-# npm >= 11.5.1 with native OIDC Trusted Publishing support).
+# (no NPM_TOKEN secret required; Node 26 ships npm >= 11.5.1 with native OIDC support).
+#
+# Supply-chain isolation:
+#   1. `verify` (contents: read only — NO id-token: write) runs `npm ci`, builds, tests,
+#      checks version/tag alignment, packs both tarballs (`npm pack`), and uploads them.
+#   2. `dry_run` (contents: read only — NO id-token: write) validates `npm publish --dry-run`
+#      against the pre-packed tarballs when workflow_dispatch runs with dry_run=true.
+#   3. `publish` (contents: read + id-token: write) runs ONLY for non-prerelease published
+#      GitHub Releases or manual `workflow_dispatch` on `main` with `dry_run=false`. It
+#      downloads the pre-packed tarballs and publishes them directly with ZERO `npm ci` or
+#      package lifecycle script execution under OIDC credentials.
+#
+# Provenance note:
+#   Sigstore `--provenance` attestations are only supported on GitHub-hosted runners
+#   (`RUNNER_ENVIRONMENT == "github-hosted"`). Self-hosted ARC runners (`aesoteric-gke`)
+#   still authenticate via npm OIDC Trusted Publishing without passing `--provenance`.
 #
 # Configured on npmjs.com under Package Settings -> Trusted Publishers -> GitHub Actions
 # for BOTH `@aesoteric/core` and `@aesoteric/cli`:
@@ -19,7 +33,7 @@ on:
         description: "Run build, tests, and npm publish --dry-run without publishing"
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions: {}
 
@@ -33,6 +47,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      core_version: ${{ steps.meta.outputs.core_version }}
+      cli_version: ${{ steps.meta.outputs.cli_version }}
+      core_tarball: ${{ steps.pack.outputs.core_tarball }}
+      cli_tarball: ${{ steps.pack.outputs.cli_tarball }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +70,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify package versions and release tag alignment
+      - name: Verify package versions, prerelease guard, and release tag alignment
+        id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
@@ -68,10 +88,16 @@ jobs:
             echo "ERROR: @aesoteric/cli dependency on @aesoteric/core (${CLI_CORE_DEP}) does not match @aesoteric/core version (${CORE_VER})." >&2
             exit 1
           fi
+          if printf '%s' "${CORE_VER}" | grep -q '-'; then
+            echo "ERROR: Prerelease version '${CORE_VER}' cannot be published to npm 'latest' tag." >&2
+            exit 1
+          fi
           if [ "${EVENT_NAME}" = "release" ] && [ "${REF_NAME}" != "v${CORE_VER}" ]; then
             echo "ERROR: Release tag '${REF_NAME}' does not match package version 'v${CORE_VER}'." >&2
             exit 1
           fi
+          echo "core_version=${CORE_VER}" >> "$GITHUB_OUTPUT"
+          echo "cli_version=${CLI_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Build all workspaces
         run: npm run build
@@ -85,20 +111,70 @@ jobs:
       - name: Verify bundled action dist/bin.js is up to date
         run: git diff --exit-code packages/action/dist/bin.js
 
+      - name: Pack @aesoteric/core and @aesoteric/cli tarballs
+        id: pack
+        run: |
+          mkdir -p dist-tarballs
+          CORE_TGZ="$(cd packages/core && npm pack --pack-destination ../../dist-tarballs | tail -n 1)"
+          CLI_TGZ="$(cd packages/cli && npm pack --pack-destination ../../dist-tarballs | tail -n 1)"
+          test -f "dist-tarballs/${CORE_TGZ}"
+          test -f "dist-tarballs/${CLI_TGZ}"
+          echo "core_tarball=${CORE_TGZ}" >> "$GITHUB_OUTPUT"
+          echo "cli_tarball=${CLI_TGZ}" >> "$GITHUB_OUTPUT"
+          ls -la dist-tarballs
+
+      - name: Upload pre-packed npm tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: dist-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  dry_run:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+
+      - name: Download pre-packed npm tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: dist-tarballs
+
+      - name: Dry-run publish pre-packed tarballs
+        env:
+          CORE_TGZ: ${{ needs.verify.outputs.core_tarball }}
+          CLI_TGZ: ${{ needs.verify.outputs.cli_tarball }}
+        run: |
+          for tgz in "${CORE_TGZ}" "${CLI_TGZ}"; do
+            case "${tgz}" in
+              *[!a-zA-Z0-9._-]*|""|*/*) echo "ERROR: unexpected tarball name '${tgz}'" >&2; exit 1 ;;
+            esac
+            test -f "dist-tarballs/${tgz}"
+          done
+          npm publish "dist-tarballs/${CORE_TGZ}" --access public --dry-run
+          npm publish "dist-tarballs/${CLI_TGZ}" --access public --dry-run
+
   publish:
     needs: verify
-    if: github.event_name == 'release' || github.ref == 'refs/heads/main' || inputs.dry_run == true
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run != true)
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Setup Node.js for OIDC Trusted Publishing
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -106,20 +182,39 @@ jobs:
           # Intentionally omit registry-url: setup-node writes //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
           # when registry-url is set, which overrides OIDC Trusted Publishing.
 
-      - name: Install dependencies and build publishable packages
+      - name: Download pre-packed npm tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: dist-tarballs
+
+      - name: Validate tarball artifacts and stable version
+        env:
+          CORE_VER: ${{ needs.verify.outputs.core_version }}
+          CLI_VER: ${{ needs.verify.outputs.cli_version }}
+          CORE_TGZ: ${{ needs.verify.outputs.core_tarball }}
+          CLI_TGZ: ${{ needs.verify.outputs.cli_tarball }}
         run: |
           npm --version
-          npm ci
-          npm run build -w @aesoteric/core
-          npm run build -w @aesoteric/cli
+          for ver in "${CORE_VER}" "${CLI_VER}"; do
+            if [ -z "${ver}" ] || printf '%s' "${ver}" | grep -q '-'; then
+              echo "ERROR: Refusing to publish empty or prerelease version '${ver}' to npm 'latest'." >&2
+              exit 1
+            fi
+          done
+          for tgz in "${CORE_TGZ}" "${CLI_TGZ}"; do
+            case "${tgz}" in
+              *[!a-zA-Z0-9._-]*|""|*/*) echo "ERROR: unexpected tarball name '${tgz}'" >&2; exit 1 ;;
+            esac
+            test -f "dist-tarballs/${tgz}"
+          done
 
       - name: Check if @aesoteric/core version is already published
         id: check_core
-        working-directory: packages/core
+        env:
+          CORE_VER: ${{ needs.verify.outputs.core_version }}
         run: |
-          NAME="$(node -p 'require("./package.json").name')"
-          VERSION="$(node -p 'require("./package.json").version')"
-          SPEC="${NAME}@${VERSION}"
+          SPEC="@aesoteric/core@${CORE_VER}"
           echo "spec=${SPEC}" >> "$GITHUB_OUTPUT"
           if out="$(npm view "${SPEC}" version --registry=https://registry.npmjs.org 2>&1)"; then
             if [ -n "${out}" ]; then
@@ -139,25 +234,40 @@ jobs:
           fi
           echo "published=false" >> "$GITHUB_OUTPUT"
 
-      - name: Publish @aesoteric/core to npm via Trusted Publishing (OIDC)
+      - name: Publish @aesoteric/core tarball via Trusted Publishing (OIDC)
         if: steps.check_core.outputs.published == 'false'
-        working-directory: packages/core
         env:
-          DRY_RUN: ${{ inputs.dry_run == true }}
+          CORE_TGZ: ${{ needs.verify.outputs.core_tarball }}
         run: |
-          if [ "${DRY_RUN}" = "true" ]; then
-            npm publish --access public --dry-run
-          else
-            npm publish --access public --provenance
+          PROVENANCE_ARGS=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            PROVENANCE_ARGS+=(--provenance)
           fi
+          npm publish "dist-tarballs/${CORE_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
+
+      - name: Wait for @aesoteric/core to propagate on npm registry
+        if: steps.check_core.outputs.published == 'false'
+        env:
+          CORE_VER: ${{ needs.verify.outputs.core_version }}
+        run: |
+          SPEC="@aesoteric/core@${CORE_VER}"
+          for attempt in 1 2 3 4 5 6; do
+            if out="$(npm view "${SPEC}" version --registry=https://registry.npmjs.org 2>/dev/null)" && [ "${out}" = "${CORE_VER}" ]; then
+              echo "${SPEC} is visible on npm registry (attempt ${attempt}/6)."
+              exit 0
+            fi
+            echo "Waiting for ${SPEC} to propagate on npm registry (attempt ${attempt}/6)..."
+            sleep 5
+          done
+          echo "ERROR: ${SPEC} did not become visible on npm registry within 30s." >&2
+          exit 1
 
       - name: Check if @aesoteric/cli version is already published
         id: check_cli
-        working-directory: packages/cli
+        env:
+          CLI_VER: ${{ needs.verify.outputs.cli_version }}
         run: |
-          NAME="$(node -p 'require("./package.json").name')"
-          VERSION="$(node -p 'require("./package.json").version')"
-          SPEC="${NAME}@${VERSION}"
+          SPEC="@aesoteric/cli@${CLI_VER}"
           echo "spec=${SPEC}" >> "$GITHUB_OUTPUT"
           if out="$(npm view "${SPEC}" version --registry=https://registry.npmjs.org 2>&1)"; then
             if [ -n "${out}" ]; then
@@ -177,14 +287,13 @@ jobs:
           fi
           echo "published=false" >> "$GITHUB_OUTPUT"
 
-      - name: Publish @aesoteric/cli to npm via Trusted Publishing (OIDC)
+      - name: Publish @aesoteric/cli tarball via Trusted Publishing (OIDC)
         if: steps.check_cli.outputs.published == 'false'
-        working-directory: packages/cli
         env:
-          DRY_RUN: ${{ inputs.dry_run == true }}
+          CLI_TGZ: ${{ needs.verify.outputs.cli_tarball }}
         run: |
-          if [ "${DRY_RUN}" = "true" ]; then
-            npm publish --access public --dry-run
-          else
-            npm publish --access public --provenance
+          PROVENANCE_ARGS=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            PROVENANCE_ARGS+=(--provenance)
           fi
+          npm publish "dist-tarballs/${CLI_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
