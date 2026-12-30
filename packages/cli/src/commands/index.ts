@@ -56,11 +56,14 @@ import {
 } from "@aesoteric/core";
 import { loadCliConfig, resolveEffectiveSettings, saveCliConfig } from "../config/index.js";
 import { EXIT_ERROR, EXIT_FAIL_ON, EXIT_OK, EXIT_SIGINT } from "../exit-codes.js";
+import { runInstallGitHubActionCommand } from "./install-github-action.js";
 
 export type CliSubcommand =
   | "login"
   | "account"
   | "whoami"
+  | "install-github-action"
+  | "install-action"
   | "review"
   | "ultrareview"
   | "agent"
@@ -76,6 +79,8 @@ export const CLI_SUBCOMMANDS: readonly CliSubcommand[] = [
   "login",
   "account",
   "whoami",
+  "install-github-action",
+  "install-action",
   "review",
   "ultrareview",
   "agent",
@@ -179,6 +184,8 @@ export function formatUnifiedHelp(): string {
     "  account [--json] [--api-key <key>] [--base-url <url>]",
     "                                     Inspect active account, bound staking wallet, daily allowance, and billing status",
     "  whoami                             Alias for account",
+    "  install-github-action [options]    1-click installer for aesoteric-labs/aesoteric-action@v1 workflow & GitHub secret",
+    "  install-action                     Alias for install-github-action",
     "  review [options]                   Multi-agent code & security review (--uncommitted | --base | --commit | --pr | --base..--head)",
     "  ultrareview [options]              Deep multi-rollout review with secret-scanned bundle & optional sandbox PoC",
     "  agent --prompt <text> [options]    General read-only or write-authorized agent loop (--json-schema, --write)",
@@ -1327,6 +1334,9 @@ export async function runCli(
     if (subcommand === "account" || subcommand === "whoami") {
       return await runAccountCommand(rest, io, combinedSignal);
     }
+    if (subcommand === "install-github-action" || subcommand === "install-action") {
+      return await runInstallGitHubActionCommand(rest, io, combinedSignal);
+    }
     if (subcommand === "review") return await runReviewCommand(rest, explicit, io, combinedSignal);
     if (subcommand === "ultrareview") return await runUltrareviewCommand(rest, io, combinedSignal);
     if (subcommand === "agent") return await runAgentCommand(rest, io, combinedSignal);
@@ -1365,3 +1375,5 @@ export async function runCli(
 }
 
 export { runAesotericReview };
+export * from "./install-github-action.js";
+export * from "../auth/device-auth.js";
