@@ -617,7 +617,7 @@ describe("@aesoteric/core — Account Self-Inspection (`fetchAccountInfo`)", () 
     }
   });
 
-  it("renders concrete next-step guidance for all 6 backend SPEND_BLOCKED_REASONS", () => {
+  it("renders concrete next-step guidance for all 7 backend SPEND_BLOCKED_REASONS", () => {
     const cases: Array<[string, RegExp]> = [
       [
         "no_stake",
@@ -626,6 +626,10 @@ describe("@aesoteric/core — Account Self-Inspection (`fetchAccountInfo`)", () 
       [
         "allowance_used",
         /Today's staking allowance is used up \(resets 00:00 UTC\)\. Stake more AIKEK or add a card at https:\/\/app\.aesoteric\.ai\/billing\./,
+      ],
+      [
+        "stake_unavailable",
+        /temporarily unavailable.*https:\/\/app\.aesoteric\.ai\/staking.*https:\/\/app\.aesoteric\.ai\/billing/i,
       ],
       [
         "key_budget_exhausted",

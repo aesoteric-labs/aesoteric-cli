@@ -145,7 +145,7 @@ export async function openBrowser(
 
   let command: string;
   let args: string[];
-  let spawnOpts: SpawnOptions = { stdio: "ignore", detached: true };
+  let spawnOpts: SpawnOptions = { stdio: "ignore", detached: true, env };
 
   if (platform === "darwin") {
     command = "open";
@@ -153,7 +153,7 @@ export async function openBrowser(
   } else if (platform === "win32") {
     command = "cmd";
     args = ["/c", "start", "", url];
-    spawnOpts = { stdio: "ignore", detached: true, windowsHide: true };
+    spawnOpts = { stdio: "ignore", detached: true, windowsHide: true, env };
   } else {
     const hasDisplay = Boolean(
       env?.DISPLAY || env?.WAYLAND_DISPLAY || env?.WSL_DISTRO_NAME || env?.WSL_INTEROP,

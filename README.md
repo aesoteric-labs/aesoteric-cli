@@ -17,21 +17,26 @@ Open-source multi-agent code review, automation, and Daybreak security engine (`
 
 - **Raw token pricing:** `$0.32` input / `$0.008` cached input / `$1.31` output per 1M tokens (typically `~$0.10–$0.25 / review` thanks to cross-agent KV prefix caching).
 - **Staking & privacy:** Eligible for `$AIKEK` staking-allowance compute credits and cash balances, with **strict Zero Data Retention (ZDR)**.
-- **Get an API key:** [`https://app.aesoteric.ai/keys`](https://app.aesoteric.ai/keys)
+- **Get an API key:** Run `aesoteric login` (1-click browser sign-in) or create a key manually at [`https://app.aesoteric.ai/keys`](https://app.aesoteric.ai/keys)
+- **Full documentation:** [`https://docs.aesoteric.ai/code-review`](https://docs.aesoteric.ai/code-review)
 
 > Prefer zero-YAML managed GitHub PR reviews? **Aesoteric Managed Cloud Code Review** (Coming Soon — flat `$0.75` Standard / `$3.00` Ultra cash per review, zero YAML): [`https://aesoteric.ai/code-review`](https://aesoteric.ai/code-review).
 
 ## Quick Start
 
+Install the CLI globally (Node.js `>= 22.19.0`) or invoke it directly with `npx`:
+
 ```bash
-npm install
-npm run build
-npm run typecheck
-npm test
+npm install -g @aesoteric/cli
+# or run without installing globally:
+npx @aesoteric/cli login
 ```
 
 ```bash
-# Save API key (~/.config/aesoteric/config.json, chmod 600)
+# 1-click browser login (saves key to ~/.config/aesoteric/config.json with chmod 600 & checks account status)
+aesoteric login
+
+# Non-interactive / CI login with an existing API key
 aesoteric login --api-key "$AESOTERIC_API_KEY"
 
 # Inspect active account, bound staking wallet, daily allowance, and billing status
@@ -60,6 +65,15 @@ aesoteric security scan --repo . --validate-sandbox
 aesoteric security triage-alert --repo . --alert results.sarif.json
 ```
 
+### Developing from Source
+
+```bash
+npm install
+npm run build
+npm run typecheck
+npm test
+```
+
 ## Security Guarantees
 
 - **Strict tool-capability isolation:** Read-only review, threat-model, scan, and alert-triage runs never expose write, push, or shell tools.
@@ -69,6 +83,7 @@ aesoteric security triage-alert --repo . --alert results.sarif.json
 
 ## Documentation
 
+- [Code Review Docs](https://docs.aesoteric.ai/code-review) — Guides, CLI reference, and GitHub Action setup
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — OSS module boundaries & locked `@aesoteric/core` interfaces
 - [SECURITY.md](./SECURITY.md) — Vulnerability disclosure & security invariants
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development setup & PR guidelines

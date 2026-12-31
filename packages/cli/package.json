@@ -1,9 +1,22 @@
 {
   "name": "@aesoteric/cli",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "description": "Local developer CLI for Aesoteric multi-agent code review, Ultrareview, agent automation, and Daybreak security",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://docs.aesoteric.ai/code-review",
+  "bugs": {
+    "url": "https://github.com/aesoteric-labs/aesoteric-cli/issues"
+  },
+  "keywords": [
+    "aesoteric",
+    "cli",
+    "code-review",
+    "ai-code-review",
+    "security",
+    "github-action",
+    "sarif"
+  ],
   "publishConfig": {
     "access": "public"
   },
@@ -14,10 +27,18 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
   "bin": {
     "aesoteric": "./dist/bin.js"
   },
@@ -31,6 +52,6 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@aesoteric/core": "1.1.0"
+    "@aesoteric/core": "1.3.0"
   }
 }
