@@ -34,6 +34,7 @@ import type {
   TurnUsageSummary,
 } from "../schema/types.js";
 import { installSqliteWarningFilter } from "../state/sqlite-warning-filter.js";
+import { redactApiKey } from "./account.js";
 import type { CacheFriendlyPromptLayout, InferenceProtocol } from "./types.js";
 
 export const DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric";
@@ -117,6 +118,9 @@ export function mapEffortToThinkingLevel(effort: ReasoningEffort): ModelThinking
   return effort;
 }
 
+export const MISSING_API_KEY_ERROR_MESSAGE =
+  "Missing AESOTERIC_API_KEY. Run 'aesoteric login' or set AESOTERIC_API_KEY (keys: https://app.aesoteric.ai/keys)";
+
 export function isAesotericEndpoint(baseUrl: string): boolean {
   try {
     const parsed = new URL(baseUrl);
@@ -124,6 +128,68 @@ export function isAesotericEndpoint(baseUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isLocalhostBaseUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Redacts both an explicit API key and any active provider API key env vars
+ * (`AESOTERIC_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) from error text.
+ */
+export function redactActiveApiKeys(
+  text: string,
+  explicitApiKey?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let out = text;
+  const candidates = [
+    explicitApiKey,
+    env.AESOTERIC_API_KEY,
+    env.OPENAI_API_KEY,
+    env.ANTHROPIC_API_KEY,
+  ];
+  for (const key of candidates) {
+    const trimmed = key?.trim();
+    if (trimmed) {
+      out = redactApiKey(out, trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fails fast before Stage 0 / LLM invocation when no API key is configured,
+ * unless targeting a localhost/127.0.0.1/::1 endpoint (or a non-Aesoteric
+ * endpoint with a matching provider env var when `checkEnv !== false`).
+ */
+export function assertApiKeyConfigured(
+  apiKey: string | undefined,
+  baseUrl: string = DEFAULT_AESOTERIC_BASE_URL,
+  options?: { checkEnv?: boolean; env?: NodeJS.ProcessEnv },
+): void {
+  if (apiKey?.trim()) return;
+  const resolvedBaseUrl = baseUrl.trim() || DEFAULT_AESOTERIC_BASE_URL;
+  if (isLocalhostBaseUrl(resolvedBaseUrl)) return;
+  if (options?.checkEnv !== false) {
+    const env = options?.env ?? process.env;
+    if (env.AESOTERIC_API_KEY?.trim()) return;
+    if (!isAesotericEndpoint(resolvedBaseUrl)) {
+      const protocol = resolveInferenceProtocol(resolvedBaseUrl);
+      const fallbackEnv =
+        protocol === "anthropic-messages" ? env.ANTHROPIC_API_KEY : env.OPENAI_API_KEY;
+      if (fallbackEnv?.trim()) return;
+    }
+  }
+  throw new Error(MISSING_API_KEY_ERROR_MESSAGE);
 }
 
 export function resolveInferenceProtocol(
@@ -449,6 +515,7 @@ export function createAesotericModels(options: CreateAesotericModelsOptions = {}
       ? ["AESOTERIC_API_KEY", "ANTHROPIC_API_KEY"]
       : ["AESOTERIC_API_KEY", "OPENAI_API_KEY"];
 
+  const isLocalhost = isLocalhostBaseUrl(baseUrl);
   const auth = explicitKey
     ? {
         apiKey: {
@@ -456,9 +523,22 @@ export function createAesotericModels(options: CreateAesotericModelsOptions = {}
           resolve: async () => ({ auth: { apiKey: explicitKey } }),
         },
       }
-    : {
-        apiKey: envApiKeyAuth("Aesoteric API key", envVars),
-      };
+    : isLocalhost
+      ? {
+          apiKey: {
+            name: "Aesoteric API key",
+            resolve: async () => {
+              for (const envVar of envVars) {
+                const val = process.env[envVar]?.trim();
+                if (val) return { auth: { apiKey: val } };
+              }
+              return { auth: { apiKey: "local-no-key" } };
+            },
+          },
+        }
+      : {
+          apiKey: envApiKeyAuth("Aesoteric API key", envVars),
+        };
 
   const aesotericEndpoint = isAesotericEndpoint(baseUrl);
 

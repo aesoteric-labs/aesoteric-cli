@@ -125,6 +125,24 @@ export class GitDiffContextSource implements ContextSource {
         .filter((s) => !s.filtered)
         .reduce((acc, s) => acc + s.added + s.deleted, 0);
 
+      const warnings: string[] = [];
+      if (unifiedDiff.length === 0) {
+        try {
+          const porcelain = await runReadOnlyGit(repoPath, ["status", "--porcelain"]);
+          const untrackedCount = porcelain
+            .split("\n")
+            .filter((line) => line.startsWith("?? "))
+            .length;
+          if (untrackedCount > 0) {
+            warnings.push(
+              `Hint: Uncommitted diff is empty (0 chars), but ${untrackedCount} untracked file(s) exist. Untracked files are excluded from \`git diff HEAD\` — run \`git add <files>\` first to include them.`,
+            );
+          }
+        } catch {
+          // Best-effort hint only
+        }
+      }
+
       const prSnapshot: PrSnapshot = {
         baseSha: headSha,
         headSha: "WORKTREE",
@@ -145,7 +163,7 @@ export class GitDiffContextSource implements ContextSource {
         instructions,
         threatModel,
         staticAnalysis,
-        warnings: [],
+        warnings,
       };
       return {
         kind: "uncommitted",

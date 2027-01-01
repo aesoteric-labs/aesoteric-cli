@@ -7,9 +7,14 @@ import {
   GitDiffContextSource,
   InMemoryStateStore,
   LOCAL_TENANT_SCOPE,
+  MISSING_API_KEY_ERROR_MESSAGE,
+  countFinderStatuses,
+  extractUniqueReviewErrors,
   formatSarifJson,
   hasFindingsAtOrAboveSeverity,
   isFindingSeverity,
+  isLocalhostBaseUrl,
+  isTotalReviewFailure,
   runAgentWorkflow,
   runReviewWorkflow,
   type FindingSeverity,
@@ -406,6 +411,39 @@ export async function runAesotericAction(
     };
   }
 
+  // Fail fast before Stage 0 / any LLM invocation when apiKey is empty (unless targeting localhost)
+  if (!inputs.apiKey?.trim() && !isLocalhostBaseUrl(inputs.baseUrl)) {
+    const missingKeySummary = MISSING_API_KEY_ERROR_MESSAGE;
+    logProgress(missingKeySummary);
+    if (ctx.stepSummaryPath) {
+      writeStepSummary(
+        ctx.stepSummaryPath,
+        `### Aesoteric Action Failed\n\n${missingKeySummary}`,
+        secretsToRedact,
+      );
+    }
+    if (ctx.outputPath) {
+      writeGitHubOutputs(
+        ctx.outputPath,
+        {
+          mode: detected.mode,
+          verdict: "skipped",
+          summary: missingKeySummary,
+          findings_count: "0",
+        },
+        secretsToRedact,
+      );
+    }
+    return {
+      exitCode: 1,
+      mode: detected.mode,
+      verdict: "skipped",
+      summary: missingKeySummary,
+      findings: [],
+      skipReason: missingKeySummary,
+    };
+  }
+
   const baseBranch =
     ctx.eventPayload.pull_request?.base?.ref ||
     ctx.eventPayload.repository?.default_branch ||
@@ -546,11 +584,21 @@ export async function runAesotericAction(
       writeStepSummary(ctx.stepSummaryPath, safeMarkdown, secretsToRedact);
     }
 
+    const totalReviewFailure = isTotalReviewFailure(reviewOut.report.telemetry);
     const breachedFailOn = Boolean(
       inputs.failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, inputs.failOn),
     );
+    const exitCode = totalReviewFailure ? 1 : breachedFailOn ? 2 : 0;
+    if (totalReviewFailure) {
+      const counts = countFinderStatuses(reviewOut.report.telemetry);
+      const uniqueErrors = extractUniqueReviewErrors(reviewOut.report.telemetry.errors);
+      const failDetail =
+        `Review failed: 0 of ${counts.total} Finder agent(s) completed` +
+        (uniqueErrors.length > 0 ? ` (${uniqueErrors.slice(0, 3).join("; ")})` : "");
+      logProgress(failDetail);
+    }
     logProgress(
-      `Review completed (verdict=${reviewOut.report.verdict}, findings=${reviewOut.report.findings.length}, exitCode=${breachedFailOn ? 2 : 0})`,
+      `Review completed (verdict=${reviewOut.report.verdict}, findings=${reviewOut.report.findings.length}, exitCode=${exitCode})`,
     );
 
     const totalTurns = reviewOut.report.telemetry.agents.reduce((a, x) => a + (x.turnsCount ?? 0), 0);
@@ -582,7 +630,7 @@ export async function runAesotericAction(
     }
 
     return {
-      exitCode: breachedFailOn ? 2 : 0,
+      exitCode,
       mode: "review",
       verdict: reviewOut.report.verdict,
       summary: safeSummary,

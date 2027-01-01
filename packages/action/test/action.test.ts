@@ -1408,4 +1408,183 @@ describe("@aesoteric/action — End-to-End Review, Agent (--json-schema), and @a
       fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
+
+  it("fails fast before Stage 0 on missing API key (remote baseUrl) and fails closed (exitCode 1) on 401/total finder failure while preserving partial review behavior", async () => {
+    const repo = createTempRepo();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-action-failclosed-"));
+    const stepSummaryPath = path.join(outDir, "step_summary.md");
+    const outputPath = path.join(outDir, "gh_output.txt");
+
+    const prCtx: ActionRuntimeContext = {
+      eventName: "pull_request",
+      eventPayload: {
+        pull_request: {
+          number: 108,
+          title: "Fail-closed test",
+          body: "",
+          base: { ref: "main", sha: repo.baseSha, repo: { full_name: "aesoteric-labs/demo" } },
+          head: { ref: "feat", sha: repo.headSha, repo: { full_name: "aesoteric-labs/demo", fork: false } },
+        },
+      },
+      repository: "aesoteric-labs/demo",
+      actor: "alice",
+      actorIsBot: false,
+      serverUrl: "https://github.com",
+      apiUrl: "https://api.github.com",
+      repoPath: repo.repoPath,
+      stepSummaryPath,
+      outputPath,
+    };
+
+    try {
+      // 1. Missing API key against remote endpoint fails fast with exitCode 1 before Stage 0
+      const missingLogs: string[] = [];
+      const missingRes = await runAesotericAction({
+        ctx: prCtx,
+        inputs: baseInputs({
+          apiKey: "",
+          baseUrl: "https://api.aesoteric.ai/v1",
+          postComment: false,
+        }),
+        onLog: (line) => missingLogs.push(line),
+      });
+      assert.equal(missingRes.exitCode, 1);
+      assert.match(
+        missingRes.summary,
+        /Missing AESOTERIC_API_KEY\. Run 'aesoteric login' or set AESOTERIC_API_KEY \(keys: https:\/\/app\.aesoteric\.ai\/keys\)/,
+      );
+      assert.equal(
+        missingLogs.some((l) => l.includes("Starting review mode")),
+        false,
+        "Must fail fast before Stage 0 / Starting review mode",
+      );
+      assert.match(fs.readFileSync(stepSummaryPath, "utf8"), /Missing AESOTERIC_API_KEY/);
+      assert.match(fs.readFileSync(outputPath, "utf8"), /Missing AESOTERIC_API_KEY/);
+
+      // 2. HTTP 401 -> 0 Finders complete -> exitCode 1 (fail closed!) and surfaces real 401 error
+      const auth401Server = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(401, { "content-type": "application/json", connection: "close" });
+          res.end(JSON.stringify({ error: { message: "Invalid or revoked API key" } }));
+        });
+      });
+      await new Promise<void>((r) => auth401Server.listen(0, "127.0.0.1", r));
+      const port401 = (auth401Server.address() as { port: number }).port;
+      const posted401Bodies: string[] = [];
+      const logs401: string[] = [];
+      try {
+        const res401 = await runAesotericAction({
+          ctx: prCtx,
+          inputs: baseInputs({
+            apiKey: "aesk-revoked-action-key",
+            baseUrl: `http://127.0.0.1:${port401}/v1`,
+            level: "quick",
+            postComment: true,
+          }),
+          githubFetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            const u = String(url);
+            const m = init?.method ?? "GET";
+            if (m === "GET" && u.includes("/issues/108/comments")) {
+              return new Response(JSON.stringify([]), { status: 200 });
+            }
+            if (m === "POST" && u.endsWith("/issues/108/comments")) {
+              const body = JSON.parse(String(init?.body ?? "{}")) as { body?: string };
+              if (body.body) posted401Bodies.push(body.body);
+              return new Response(
+                JSON.stringify({ id: 801, html_url: "https://github.com/aesoteric-labs/demo/pull/108#issuecomment-801" }),
+                { status: 201 },
+              );
+            }
+            return new Response("Not Found", { status: 404 });
+          }) as typeof fetch,
+          onLog: (line) => logs401.push(line),
+        });
+
+        assert.equal(res401.exitCode, 1, "Action MUST exit 1 when 0 Finders complete on 401");
+        assert.match(res401.summary, /401.*Invalid or revoked API key/);
+        assert.ok(
+          logs401.some((l) => l.includes("Review failed: 0 of") && l.includes("401")),
+          `Expected failure summary with 401 in action logs, got:\n${logs401.join("\n")}`,
+        );
+        assert.equal(posted401Bodies.length, 1);
+        assert.match(posted401Bodies[0], /401.*Invalid or revoked API key/);
+        assert.equal(posted401Bodies[0].includes("aesk-revoked-action-key"), false);
+      } finally {
+        auth401Server.close();
+      }
+
+      // 3. Partial failure where 1 Finder succeeds and another fails -> preserves exitCode 0 (no failOn)
+      const partialServer = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as CapturedLlmRequest;
+        const brief = String(body.messages[2]?.content ?? "");
+        if (brief.includes("Stage 0 — Dynamic Triage Orchestrator")) {
+          res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+          res.end(
+            sseToolCalls([
+              {
+                id: "call_triage_partial",
+                name: "submit_triage",
+                args: {
+                  review_level: "standard",
+                  is_high_risk: false,
+                  rationale: "Two specialists",
+                  specialists: [
+                    {
+                      id: "ok-finder",
+                      label: "OK Finder",
+                      focus_files: ["src/calc.ts"],
+                      focus_prompt: "Check ok",
+                      is_security: false,
+                      rollouts: 1,
+                    },
+                    {
+                      id: "err-finder",
+                      label: "Err Finder",
+                      focus_files: ["src/calc.ts"],
+                      focus_prompt: "Check security",
+                      is_security: true,
+                      rollouts: 1,
+                    },
+                  ],
+                },
+              },
+            ]),
+          );
+          return;
+        }
+        if (brief.includes("`err-finder`")) {
+          res.writeHead(502, { "content-type": "application/json", connection: "close" });
+          res.end(JSON.stringify({ error: { message: "Upstream transient failure" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        res.end(sseToolCalls([{ id: "call_ok_finder", name: "submit_findings", args: { findings: [] } }]));
+      });
+      await new Promise<void>((r) => partialServer.listen(0, "127.0.0.1", r));
+      const partialPort = (partialServer.address() as { port: number }).port;
+      try {
+        const partialRes = await runAesotericAction({
+          ctx: prCtx,
+          inputs: baseInputs({
+            apiKey: "",
+            baseUrl: `http://127.0.0.1:${partialPort}/v1`,
+            level: "standard",
+            postComment: false,
+          }),
+          onLog: () => {},
+        });
+        assert.equal(partialRes.exitCode, 0, "Partial review with >=1 completed Finder must preserve exitCode 0 when no --fail-on breached");
+        assert.equal(partialRes.verdict, "comment");
+        assert.match(partialRes.summary, /Partial Review/);
+      } finally {
+        partialServer.close();
+      }
+    } finally {
+      repo.cleanup();
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
 });

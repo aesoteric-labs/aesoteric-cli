@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { GitHubContextProvider, IncrementalReviewContext, LegacySeverityCounts, PipelineFinding, ReviewTelemetry, SeverityCounts, Finding as CanonicalFinding } from "../../core/schema/types.js";
-import { countCanonicalSeverities, normalizeReviewLevelSetting, pipelineFindingToCanonical } from "../../core/schema/types.js";
+import { countCanonicalSeverities, extractUniqueReviewErrors, normalizeReviewLevelSetting, pipelineFindingToCanonical } from "../../core/schema/types.js";
 
 export interface ReviewProgressEvent {
   elapsedMs: number;
@@ -94,7 +94,9 @@ import {
 } from "../../core/context/snapshot.js";
 import { countLegacySeverities as countSeverities, renderReviewMarkdown, sortLegacyFindings as sortFindings } from "../../core/schema/formatters.js";
 import {
+  assertApiKeyConfigured,
   createAesotericModels,
+  DEFAULT_AESOTERIC_BASE_URL,
   DEFAULT_EFFORT,
   DEFAULT_FINDER_CONCURRENCY,
   DEFAULT_MAX_TOKENS,
@@ -112,6 +114,7 @@ import {
   mapEffortToThinkingLevel,
   readConversationTurnMetrics,
   readConversationUsage,
+  redactActiveApiKeys,
   resolveFinderMaxTurns,
   resolveFinderSoftWrapUpAfterTurns,
   resolveVerifierSoftWrapUpAfterTurns,
@@ -1479,12 +1482,51 @@ interface DurableConversationRuntime {
   conversation: (id: ConversationId, ctx: never) => Promise<
     | {
         submit: (draft: { type: "input"; content: string; requestId: string }, ctx: never) => Promise<{
-          wait: (ctx: never) => Promise<{ status: string; answer?: string; reason?: string }>;
+          wait: (ctx: never) => Promise<{ status: string; answer?: string; reason?: string; detail?: unknown }>;
         }>;
         abort: (ctx: never) => Promise<void>;
       }
     | undefined
   >;
+}
+
+function extractSettlementDetail(detail: unknown): string | undefined {
+  if (typeof detail === "string") {
+    const normalized = detail.replace(/\s+/g, " ").trim();
+    return normalized || undefined;
+  }
+  if (detail && typeof detail === "object") {
+    const obj = detail as Record<string, unknown>;
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return obj.message.replace(/\s+/g, " ").trim();
+    }
+    if (typeof obj.error === "string" && obj.error.trim()) {
+      return obj.error.replace(/\s+/g, " ").trim();
+    }
+    try {
+      const serialized = JSON.stringify(detail);
+      if (serialized && serialized !== "{}") return serialized.replace(/\s+/g, " ").trim();
+    } catch {
+      // ignore non-serializable detail
+    }
+  }
+  return undefined;
+}
+
+function formatSettlementFailureError(
+  toolName: string,
+  settled: { status: string; reason?: string; detail?: unknown },
+  apiKey?: string,
+): string {
+  const rawDetail = extractSettlementDetail(settled.detail);
+  const safeDetail = rawDetail ? redactActiveApiKeys(rawDetail, apiKey).slice(0, 500) : undefined;
+  if (safeDetail) {
+    if (settled.reason === "model_error") {
+      return `API error: ${safeDetail}`;
+    }
+    return `${safeDetail} (status=${settled.status}, reason=${settled.reason ?? "none"})`;
+  }
+  return `Agent ended without calling ${toolName} (status=${settled.status}, reason=${settled.reason ?? "none"})`;
 }
 
 async function readAssistantEntryText(
@@ -1532,6 +1574,7 @@ async function runAgentConversation<TResult>(params: {
   onEnterSubmitOnly?: (conversationId: ConversationId) => void;
   shouldAbortNudge?: () => boolean;
   getAbortReason?: () => string | undefined;
+  apiKey?: string;
   context: never;
 }): Promise<{
   conversationId?: ConversationId;
@@ -1592,7 +1635,7 @@ async function runAgentConversation<TResult>(params: {
     return { conversationId: convId, status: "failed", error: preSubmitAbort };
   }
 
-  let settled: { status: string; answer?: string; reason?: string };
+  let settled: { status: string; answer?: string; reason?: string; detail?: unknown };
   try {
     const sub = await conv.submit(
       { type: "input", content: params.brief, requestId: params.requestId },
@@ -1621,6 +1664,8 @@ async function runAgentConversation<TResult>(params: {
     return { conversationId: convId, status: "failed", error: abortReasonAfterRun };
   }
 
+  let finalSettled = settled;
+
   // If the model ended with text or hit turn_limit without calling the terminal tool, nudge once cleanly!
   if (!params.shouldAbortNudge?.() && (settled.status === "done" || settled.reason === "turn_limit")) {
     params.onEnterSubmitOnly?.(convId);
@@ -1629,7 +1674,7 @@ async function runAgentConversation<TResult>(params: {
       return undefined;
     }, params.context);
 
-    let nudgeSettled: { status: string; answer?: string; reason?: string };
+    let nudgeSettled: { status: string; answer?: string; reason?: string; detail?: unknown };
     try {
       const nudgeSub = await conv.submit(
         {
@@ -1640,6 +1685,7 @@ async function runAgentConversation<TResult>(params: {
         params.context,
       );
       nudgeSettled = await nudgeSub.wait(params.context);
+      finalSettled = nudgeSettled;
     } catch (err) {
       const afterNudgeErr = params.getResult(convId);
       if (afterNudgeErr) {
@@ -1680,7 +1726,7 @@ async function runAgentConversation<TResult>(params: {
   return {
     conversationId: convId,
     status: "failed",
-    error: `Agent ended without calling ${params.toolName} (status=${settled.status}, reason=${settled.reason ?? "none"})`,
+    error: formatSettlementFailureError(params.toolName, finalSettled, params.apiKey),
   };
 }
 
@@ -1701,6 +1747,7 @@ export async function runAesotericReview(
         : "Review aborted before start",
     );
   }
+  assertApiKeyConfigured(request.apiKey, request.baseUrl ?? DEFAULT_AESOTERIC_BASE_URL);
   const overallStart = Date.now();
   const baseEffort: ReasoningEffort = request.effort ?? DEFAULT_EFFORT;
   const finderEffort: ReasoningEffort = request.finderEffort ?? baseEffort;
@@ -1805,7 +1852,7 @@ export async function runAesotericReview(
 
   if (snapshot.warnings.length > 0) {
     for (const w of snapshot.warnings) {
-      log(`WARNING: ${w}`);
+      log(w.startsWith("Hint:") ? w : `WARNING: ${w}`);
     }
   }
 
@@ -2189,6 +2236,7 @@ export async function runAesotericReview(
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
           getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
+          apiKey: request.apiKey,
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
@@ -2341,6 +2389,7 @@ export async function runAesotericReview(
               }
               return undefined;
             },
+            apiKey: request.apiKey,
             context: context as never,
           });
         } finally {
@@ -2437,6 +2486,7 @@ export async function runAesotericReview(
             onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
             shouldAbortNudge: isStopped,
             getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
+            apiKey: request.apiKey,
             context: context as never,
           });
         } finally {
@@ -2511,6 +2561,7 @@ export async function runAesotericReview(
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           getAbortReason: () => (timedOut ? formatGracefulTimeoutError() : undefined),
+          apiKey: request.apiKey,
           context: context as never,
         });
         const durationMs = Date.now() - startedAt;
@@ -3794,6 +3845,7 @@ export async function runAesotericReview(
           `Tie-breakers arbitrated ${tieBreakersRun} contested drop(s): ${tieBreakersOverturned} overturned, ${tieBreakersConfirmed} confirmed.`,
         );
       }
+      const uniqueErrors = extractUniqueReviewErrors(errors);
       if (timedOutPartial) {
         const timeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1000));
         summaryParts.push(
@@ -3801,7 +3853,8 @@ export async function runAesotericReview(
         );
       } else if (incompleteAgents.length > 0) {
         summaryParts.push(
-          `⚠️ Partial Review: ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).`,
+          `⚠️ Partial Review: ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).` +
+            (uniqueErrors.length > 0 ? ` Error(s): ${uniqueErrors.slice(0, 3).join("; ")}.` : ""),
         );
       }
       const summary = summaryParts.join(" ");

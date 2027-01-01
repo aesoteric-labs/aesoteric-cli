@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import {
   countCanonicalSeverities,
+  extractUniqueReviewErrors,
   sortCanonicalFindings,
   type DiffSide,
   type DroppedCandidate,
@@ -129,10 +130,14 @@ export function renderCanonicalMarkdown(params: {
   lines.push("");
 
   if (isPartial && params.telemetry) {
+    const uniqueErrors = extractUniqueReviewErrors(params.telemetry.errors);
     lines.push("> [!WARNING]");
     lines.push(
       `> **⚠️ Partial Review — ${incompleteCount} agent(s) did not complete:** ${params.telemetry.incompleteAgents.map((a) => `\`${a}\``).join(", ")}`,
     );
+    if (uniqueErrors.length > 0) {
+      lines.push(`> **Error(s):** ${uniqueErrors.slice(0, 3).join("; ")}`);
+    }
     lines.push(
       "> Findings or verification coverage may be incomplete. Do not treat this run as a clean pass until all review agents complete.",
     );
@@ -243,10 +248,14 @@ export function renderReviewMarkdown(params: {
   lines.push("");
 
   if (isPartial) {
+    const uniqueErrors = extractUniqueReviewErrors(params.telemetry.errors);
     lines.push("> [!WARNING]");
     lines.push(
       `> **⚠️ Partial Review — ${incompleteCount} agent(s) did not complete:** ${params.telemetry.incompleteAgents.map((a) => `\`${a}\``).join(", ")}`,
     );
+    if (uniqueErrors.length > 0) {
+      lines.push(`> **Error(s):** ${uniqueErrors.slice(0, 3).join("; ")}`);
+    }
     lines.push(
       "> Findings or verification coverage may be incomplete. Do not treat this run as a clean pass until all review agents complete.",
     );

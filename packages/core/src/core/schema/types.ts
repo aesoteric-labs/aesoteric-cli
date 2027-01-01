@@ -613,3 +613,54 @@ export function createEmptyTokenUsageSummary(): TokenUsageSummary {
     costFromProvider: false,
   };
 }
+
+/**
+ * Counts Finder agent completion states from `ReviewTelemetry`.
+ */
+export function countFinderStatuses(
+  telemetry: Pick<ReviewTelemetry, "agents" | "finderRunsCount">,
+): { total: number; completed: number; failed: number } {
+  const finderAgents = telemetry.agents.filter((a) => a.name.startsWith("Finder ("));
+  const total = Math.max(telemetry.finderRunsCount, finderAgents.length);
+  let completed = 0;
+  let failed = 0;
+  for (const agent of finderAgents) {
+    if (agent.status === "completed" || agent.status === "fallback") {
+      completed += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  return { total, completed, failed };
+}
+
+/**
+ * Returns true when ZERO Finder agents completed cleanly (e.g. auth/billing 401/402
+ * failure, upstream outage, or every Finder erroring out), signaling a total review
+ * failure that must exit non-zero (fail-closed) in CLI and GitHub Action runners.
+ */
+export function isTotalReviewFailure(
+  telemetry: Pick<ReviewTelemetry, "agents" | "finderRunsCount">,
+): boolean {
+  return countFinderStatuses(telemetry).completed === 0;
+}
+
+const AGENT_ERROR_PREFIX_RE =
+  /^(?:Triage \(Stage 0\)|(?:Finder|Verifier|Tie-Breaker) \((?:\([^()]*\)|[^()])+\)):\s*/;
+
+/**
+ * Deduplicates per-agent telemetry error strings (stripping leading agent-name prefixes
+ * and normalizing embedded newlines) so banners and CLI/Action error summaries surface
+ * the root upstream error cleanly once without breaking Markdown blockquotes.
+ */
+export function extractUniqueReviewErrors(errors: readonly string[]): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of errors) {
+    const cleaned = raw.replace(AGENT_ERROR_PREFIX_RE, "").replace(/\s+/g, " ").trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    unique.push(cleaned);
+  }
+  return unique;
+}

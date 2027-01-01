@@ -42594,6 +42594,24 @@ function sortCanonicalFindings(findings) {
     return lineDiff !== 0 ? lineDiff : a.id.localeCompare(b.id);
   });
 }
+function countFinderStatuses(telemetry) {
+  let finderAgents = telemetry.agents.filter((a) => a.name.startsWith("Finder (")), total = Math.max(telemetry.finderRunsCount, finderAgents.length), completed = 0, failed = 0;
+  for (let agent of finderAgents)
+    agent.status === "completed" || agent.status === "fallback" ? completed += 1 : failed += 1;
+  return { total, completed, failed };
+}
+function isTotalReviewFailure(telemetry) {
+  return countFinderStatuses(telemetry).completed === 0;
+}
+var AGENT_ERROR_PREFIX_RE = /^(?:Triage \(Stage 0\)|(?:Finder|Verifier|Tie-Breaker) \((?:\([^()]*\)|[^()])+\)):\s*/;
+function extractUniqueReviewErrors(errors) {
+  let unique = [], seen = /* @__PURE__ */ new Set();
+  for (let raw of errors) {
+    let cleaned = raw.replace(AGENT_ERROR_PREFIX_RE, "").replace(/\s+/g, " ").trim();
+    !cleaned || seen.has(cleaned) || (seen.add(cleaned), unique.push(cleaned));
+  }
+  return unique;
+}
 
 // ../core/dist/core/schema/sarif.js
 var SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json", SARIF_VERSION = "2.1.0", SARIF_SEVERITY_MAP = {
@@ -42740,7 +42758,11 @@ function formatUsd(usd) {
 }
 function renderReviewMarkdown(params) {
   let sorted = sortLegacyFindings(params.findings), counts = countLegacySeverities(sorted), prLabel = params.prNumber ? `PR #${params.prNumber}` : "Pull Request", incompleteCount = params.telemetry.incompleteAgents.length, isPartial = incompleteCount > 0, verdictEmoji = params.verdict === "approve" ? "\u2705 Approve" : params.verdict === "request_changes" ? "\u{1F6A8} Request Changes" : "\u{1F4AC} Comment", lines2 = [];
-  if (lines2.push(`### Aesoteric Review \u2014 ${prLabel}: ${params.prTitle}`), lines2.push(""), lines2.push(`**Verdict:** ${verdictEmoji} \xB7 **Level:** \`${params.telemetry.reviewLevel}\` \xB7 **Head:** \`${params.headSha.slice(0, 10)}\` \xB7 **Model:** \`${params.telemetry.modelId}\``), lines2.push(""), isPartial && (lines2.push("> [!WARNING]"), lines2.push(`> **\u26A0\uFE0F Partial Review \u2014 ${incompleteCount} agent(s) did not complete:** ${params.telemetry.incompleteAgents.map((a) => `\`${a}\``).join(", ")}`), lines2.push("> Findings or verification coverage may be incomplete. Do not treat this run as a clean pass until all review agents complete."), lines2.push("")), params.telemetry.headMatchesWorkingTree || (lines2.push("> [!NOTE]"), lines2.push(`> **Working-tree HEAD mismatch:** Local checkout is at \`${params.telemetry.workingTreeHeadSha?.slice(0, 12) ?? "unknown"}\` while review target \`headSha\` is \`${params.headSha.slice(0, 12)}\`.`), lines2.push("")), lines2.push(params.summary.trim()), lines2.push(""), lines2.push("| Severity | Count | Meaning |"), lines2.push("| :--- | :---: | :--- |"), lines2.push(`| \u{1F534} **Important** | ${counts.important} | Bug, broken wiring, security/billing hazard, or scope/architecture flaw to fix before merge |`), lines2.push(`| \u{1F7E1} **Nit** | ${counts.nit} | Minor edge case, test gap, or clarity issue worth fixing |`), lines2.push(`| \u{1F7E3} **Pre-existing** | ${counts.pre_existing} | Real bug discovered in untouched surrounding code |`), lines2.push(""), sorted.length === 0 ? (isPartial ? lines2.push(`\u26A0\uFE0F Partial Review \u2014 ${incompleteCount} agent(s) did not complete. Zero verified findings were emitted, so this review cannot confirm the PR is issue-free.`) : lines2.push("No issues found after multi-lens analysis and parallel candidate verification."), lines2.push("")) : (lines2.push("---"), lines2.push(""), lines2.push("## Findings"), lines2.push(""), sorted.forEach((f, idx) => {
+  if (lines2.push(`### Aesoteric Review \u2014 ${prLabel}: ${params.prTitle}`), lines2.push(""), lines2.push(`**Verdict:** ${verdictEmoji} \xB7 **Level:** \`${params.telemetry.reviewLevel}\` \xB7 **Head:** \`${params.headSha.slice(0, 10)}\` \xB7 **Model:** \`${params.telemetry.modelId}\``), lines2.push(""), isPartial) {
+    let uniqueErrors = extractUniqueReviewErrors(params.telemetry.errors);
+    lines2.push("> [!WARNING]"), lines2.push(`> **\u26A0\uFE0F Partial Review \u2014 ${incompleteCount} agent(s) did not complete:** ${params.telemetry.incompleteAgents.map((a) => `\`${a}\``).join(", ")}`), uniqueErrors.length > 0 && lines2.push(`> **Error(s):** ${uniqueErrors.slice(0, 3).join("; ")}`), lines2.push("> Findings or verification coverage may be incomplete. Do not treat this run as a clean pass until all review agents complete."), lines2.push("");
+  }
+  if (params.telemetry.headMatchesWorkingTree || (lines2.push("> [!NOTE]"), lines2.push(`> **Working-tree HEAD mismatch:** Local checkout is at \`${params.telemetry.workingTreeHeadSha?.slice(0, 12) ?? "unknown"}\` while review target \`headSha\` is \`${params.headSha.slice(0, 12)}\`.`), lines2.push("")), lines2.push(params.summary.trim()), lines2.push(""), lines2.push("| Severity | Count | Meaning |"), lines2.push("| :--- | :---: | :--- |"), lines2.push(`| \u{1F534} **Important** | ${counts.important} | Bug, broken wiring, security/billing hazard, or scope/architecture flaw to fix before merge |`), lines2.push(`| \u{1F7E1} **Nit** | ${counts.nit} | Minor edge case, test gap, or clarity issue worth fixing |`), lines2.push(`| \u{1F7E3} **Pre-existing** | ${counts.pre_existing} | Real bug discovered in untouched surrounding code |`), lines2.push(""), sorted.length === 0 ? (isPartial ? lines2.push(`\u26A0\uFE0F Partial Review \u2014 ${incompleteCount} agent(s) did not complete. Zero verified findings were emitted, so this review cannot confirm the PR is issue-free.`) : lines2.push("No issues found after multi-lens analysis and parallel candidate verification."), lines2.push("")) : (lines2.push("---"), lines2.push(""), lines2.push("## Findings"), lines2.push(""), sorted.forEach((f, idx) => {
     lines2.push(`#### ${idx + 1}. ${LEGACY_SEVERITY_BADGE[f.severity]} \u2014 ${f.title}`);
     let metaParts = [
       `**Location:** ${formatLegacyLineRef(f)} (\`${f.side}\`)`,
@@ -54931,6 +54953,23 @@ init_errors3();
 init_ids();
 init_scan();
 
+// ../core/dist/core/runtime/account.js
+function expandSecretVariants(secret) {
+  let variants = /* @__PURE__ */ new Set([secret]), uri = encodeURIComponent(secret);
+  uri !== secret && variants.add(uri);
+  let b64 = Buffer.from(secret, "utf8").toString("base64"), b64NoPad = b64.replace(/=+$/, ""), b64Url = Buffer.from(secret, "utf8").toString("base64url"), b64UrlPadded = b64.replace(/\+/g, "-").replace(/\//g, "_");
+  return variants.add(b64), b64NoPad.length >= 8 && variants.add(b64NoPad), variants.add(b64Url), b64UrlPadded !== b64Url && variants.add(b64UrlPadded), [...variants].sort((a, b) => b.length - a.length);
+}
+function redactApiKey(text, apiKey) {
+  let secret = apiKey.trim();
+  if (!secret || !text)
+    return text;
+  let out = text;
+  for (let variant of expandSecretVariants(secret))
+    out.includes(variant) && (out = out.split(variant).join("[REDACTED]"));
+  return out;
+}
+
 // ../core/dist/core/runtime/models.js
 var DEFAULT_AESOTERIC_PROVIDER_ID = "aesoteric", DEFAULT_AESOTERIC_BASE_URL = "https://api.aesoteric.ai/v1", DEFAULT_AESOTERIC_MODEL = "DeepSeek-V4.1-Flash-1214-aeso", DEFAULT_TEMPERATURE = 1, DEFAULT_TOP_P = 0.95, DEFAULT_MAX_TOKENS = 131072, DEFAULT_SUBMIT_ONLY_MAX_TOKENS = 32768, DEFAULT_CONTEXT_WINDOW = 1048576;
 var DEFAULT_STREAM_TIMEOUT_MS = 3e5, DEFAULT_PER_TURN_TIMEOUT_MS = 12e5, DEFAULT_REVIEW_TIMEOUT_MS = 24e5, DEFAULT_PREWARM_FALLBACK_MS = 3e4, DEFAULT_EFFORT = "high";
@@ -54957,12 +54996,50 @@ function resolveVerifierSoftWrapUpAfterTurns(verifierMaxTurns, explicitVerifierS
 function mapEffortToThinkingLevel(effort) {
   return effort === "none" ? "off" : effort;
 }
+var MISSING_API_KEY_ERROR_MESSAGE = "Missing AESOTERIC_API_KEY. Run 'aesoteric login' or set AESOTERIC_API_KEY (keys: https://app.aesoteric.ai/keys)";
 function isAesotericEndpoint(baseUrl) {
   try {
     let parsed = new URL(baseUrl);
     return parsed.hostname === "api.aesoteric.ai" || parsed.hostname.endsWith(".aesoteric.ai");
   } catch {
     return !1;
+  }
+}
+function isLocalhostBaseUrl(baseUrl) {
+  try {
+    let parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+      return !1;
+    let host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return !1;
+  }
+}
+function redactActiveApiKeys(text, explicitApiKey, env = process.env) {
+  let out = text, candidates = [
+    explicitApiKey,
+    env.AESOTERIC_API_KEY,
+    env.OPENAI_API_KEY,
+    env.ANTHROPIC_API_KEY
+  ];
+  for (let key of candidates) {
+    let trimmed = key?.trim();
+    trimmed && (out = redactApiKey(out, trimmed));
+  }
+  return out;
+}
+function assertApiKeyConfigured(apiKey, baseUrl = DEFAULT_AESOTERIC_BASE_URL, options) {
+  if (apiKey?.trim())
+    return;
+  let resolvedBaseUrl = baseUrl.trim() || DEFAULT_AESOTERIC_BASE_URL;
+  if (!isLocalhostBaseUrl(resolvedBaseUrl)) {
+    if (options?.checkEnv !== !1) {
+      let env = options?.env ?? process.env;
+      if (env.AESOTERIC_API_KEY?.trim() || !isAesotericEndpoint(resolvedBaseUrl) && (resolveInferenceProtocol(resolvedBaseUrl) === "anthropic-messages" ? env.ANTHROPIC_API_KEY : env.OPENAI_API_KEY)?.trim())
+        return;
+    }
+    throw new Error(MISSING_API_KEY_ERROR_MESSAGE);
   }
 }
 function resolveInferenceProtocol(baseUrl, explicitProtocol) {
@@ -55033,13 +55110,25 @@ function wrapApiWithPerTurnTimeout(baseApi, perTurnTimeoutMs, hooks) {
 function createAesotericModels(options = {}) {
   let providerId = DEFAULT_AESOTERIC_PROVIDER_ID, baseUrl = (options.baseUrl ?? DEFAULT_AESOTERIC_BASE_URL).replace(/\/+$/, ""), modelId = options.modelId ?? DEFAULT_AESOTERIC_MODEL, protocol = resolveInferenceProtocol(baseUrl, options.protocol), maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS, contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW, temperature = options.temperature ?? DEFAULT_TEMPERATURE, topP = options.topP ?? DEFAULT_TOP_P, perTurnTimeoutMs = options.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, headers = {};
   options.strictZdr && (headers["x-prompt-cache-retention"] = "none");
-  let explicitKey = options.apiKey?.trim(), auth = explicitKey ? {
+  let explicitKey = options.apiKey?.trim(), envVars = protocol === "anthropic-messages" ? ["AESOTERIC_API_KEY", "ANTHROPIC_API_KEY"] : ["AESOTERIC_API_KEY", "OPENAI_API_KEY"], isLocalhost = isLocalhostBaseUrl(baseUrl), auth = explicitKey ? {
     apiKey: {
       name: "Aesoteric API key",
       resolve: async () => ({ auth: { apiKey: explicitKey } })
     }
+  } : isLocalhost ? {
+    apiKey: {
+      name: "Aesoteric API key",
+      resolve: async () => {
+        for (let envVar of envVars) {
+          let val = process.env[envVar]?.trim();
+          if (val)
+            return { auth: { apiKey: val } };
+        }
+        return { auth: { apiKey: "local-no-key" } };
+      }
+    }
   } : {
-    apiKey: envApiKeyAuth("Aesoteric API key", protocol === "anthropic-messages" ? ["AESOTERIC_API_KEY", "ANTHROPIC_API_KEY"] : ["AESOTERIC_API_KEY", "OPENAI_API_KEY"])
+    apiKey: envApiKeyAuth("Aesoteric API key", envVars)
   }, aesotericEndpoint = isAesotericEndpoint(baseUrl), model2 = protocol === "anthropic-messages" ? {
     id: modelId,
     name: `${modelId} (Anthropic-compatible)`,
@@ -55852,7 +55941,15 @@ var execFileAsync4 = promisify3(execFile3), GitDiffContextSource = class {
 `).map((l) => normalizeRepoPath(l)).filter(Boolean), orderedFileStats = [...parsedStats].sort((a, b) => a.filtered !== b.filtered ? a.filtered ? 1 : -1 : a.riskTier - b.riskTier), [instructions, threatModel] = await Promise.all([
         loadBaseInstructions(repoPath, headSha2, changedFiles),
         loadBaseThreatModel(repoPath, headSha2, this.opts.threatModelPath)
-      ]), staticAnalysis2 = this.opts.staticCheck ? await runStaticAnalysis({ repoPath, changedFiles }) : void 0, { unifiedDiff, diffTruncated } = filterAndRiskOrderDiff(rawDiff), filteredLockfiles = orderedFileStats.filter((s) => s.filtered).map((s) => s.path), nonLockfileChangedLines = orderedFileStats.filter((s) => !s.filtered).reduce((acc, s) => acc + s.added + s.deleted, 0), prSnapshot2 = {
+      ]), staticAnalysis2 = this.opts.staticCheck ? await runStaticAnalysis({ repoPath, changedFiles }) : void 0, { unifiedDiff, diffTruncated } = filterAndRiskOrderDiff(rawDiff), filteredLockfiles = orderedFileStats.filter((s) => s.filtered).map((s) => s.path), nonLockfileChangedLines = orderedFileStats.filter((s) => !s.filtered).reduce((acc, s) => acc + s.added + s.deleted, 0), warnings = [];
+      if (unifiedDiff.length === 0)
+        try {
+          let untrackedCount = (await runReadOnlyGit(repoPath, ["status", "--porcelain"])).split(`
+`).filter((line) => line.startsWith("?? ")).length;
+          untrackedCount > 0 && warnings.push(`Hint: Uncommitted diff is empty (0 chars), but ${untrackedCount} untracked file(s) exist. Untracked files are excluded from \`git diff HEAD\` \u2014 run \`git add <files>\` first to include them.`);
+        } catch {
+        }
+      let prSnapshot2 = {
         baseSha: headSha2,
         headSha: "WORKTREE",
         resolvedHeadSha: headSha2,
@@ -55872,7 +55969,7 @@ var execFileAsync4 = promisify3(execFile3), GitDiffContextSource = class {
         instructions,
         threatModel,
         staticAnalysis: staticAnalysis2,
-        warnings: []
+        warnings
       };
       return {
         kind: "uncommitted",
@@ -57731,6 +57828,27 @@ function tryParseFallbackVerificationJson(text) {
       return;
     }
 }
+function extractSettlementDetail(detail) {
+  if (typeof detail == "string")
+    return detail.replace(/\s+/g, " ").trim() || void 0;
+  if (detail && typeof detail == "object") {
+    let obj2 = detail;
+    if (typeof obj2.message == "string" && obj2.message.trim())
+      return obj2.message.replace(/\s+/g, " ").trim();
+    if (typeof obj2.error == "string" && obj2.error.trim())
+      return obj2.error.replace(/\s+/g, " ").trim();
+    try {
+      let serialized = JSON.stringify(detail);
+      if (serialized && serialized !== "{}")
+        return serialized.replace(/\s+/g, " ").trim();
+    } catch {
+    }
+  }
+}
+function formatSettlementFailureError(toolName2, settled2, apiKey) {
+  let rawDetail = extractSettlementDetail(settled2.detail), safeDetail = rawDetail ? redactActiveApiKeys(rawDetail, apiKey).slice(0, 500) : void 0;
+  return safeDetail ? settled2.reason === "model_error" ? `API error: ${safeDetail}` : `${safeDetail} (status=${settled2.status}, reason=${settled2.reason ?? "none"})` : `Agent ended without calling ${toolName2} (status=${settled2.status}, reason=${settled2.reason ?? "none"})`;
+}
 async function readAssistantEntryText(runtime, answerId, context) {
   let answerText = "";
   return await runtime.commit(async (tx) => {
@@ -57782,6 +57900,7 @@ async function runAgentConversation(params) {
   let abortReasonAfterRun = params.getAbortReason?.();
   if (abortReasonAfterRun)
     return { conversationId: convId, status: "failed", error: abortReasonAfterRun };
+  let finalSettled = settled2;
   if (!params.shouldAbortNudge?.() && (settled2.status === "done" || settled2.reason === "turn_limit")) {
     params.onEnterSubmitOnly?.(convId), await params.runtime.commit(async (tx) => {
       await configure(tx, convId, { maxTurns: 3 });
@@ -57792,7 +57911,7 @@ async function runAgentConversation(params) {
         type: "input",
         content: `STOP reading files immediately. You have reached your inspection budget. Keep reasoning brief (a few sentences) and call \`${params.toolName}\` immediately with concise, high-signal findings based on what you have already verified (do not call any other tool).`,
         requestId: `${params.requestId}:nudge`
-      }, params.context)).wait(params.context);
+      }, params.context)).wait(params.context), finalSettled = nudgeSettled;
     } catch (err) {
       let afterNudgeErr = params.getResult(convId);
       if (afterNudgeErr)
@@ -57819,7 +57938,7 @@ async function runAgentConversation(params) {
   return finalAbortReason ? { conversationId: convId, status: "failed", error: finalAbortReason } : {
     conversationId: convId,
     status: "failed",
-    error: `Agent ended without calling ${params.toolName} (status=${settled2.status}, reason=${settled2.reason ?? "none"})`
+    error: formatSettlementFailureError(params.toolName, finalSettled, params.apiKey)
   };
 }
 var ReviewAbortedError = class extends Error {
@@ -57830,6 +57949,7 @@ var ReviewAbortedError = class extends Error {
 async function runAesotericReview(request2) {
   if (request2.abortSignal?.aborted)
     throw new ReviewAbortedError(request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason.message : "Review aborted before start");
+  assertApiKeyConfigured(request2.apiKey, request2.baseUrl ?? DEFAULT_AESOTERIC_BASE_URL);
   let overallStart = Date.now(), baseEffort = request2.effort ?? DEFAULT_EFFORT, finderEffort = request2.finderEffort ?? baseEffort, verifierEffort = request2.verifierEffort ?? baseEffort, triageEffort = baseEffort, explicitFinderMaxTurns = request2.maxTurnsFinder !== void 0 ? Math.max(1, Math.floor(request2.maxTurnsFinder)) : void 0, maxTurnsVerifier = request2.maxTurnsVerifier ?? DEFAULT_MAX_TURNS_VERIFIER, explicitSoftWrapUpAfterTurns = request2.softWrapUpAfterTurns !== void 0 ? Math.max(0, Math.floor(request2.softWrapUpAfterTurns)) : void 0, effectiveVerifierSoftWrapUpAfterTurns = resolveVerifierSoftWrapUpAfterTurns(maxTurnsVerifier, request2.verifierSoftWrapUpAfterTurns), maxTokensPerTurn = request2.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS, requestedSubmitOnlyMaxTokens = request2.submitOnlyMaxTokens !== void 0 && Number.isFinite(request2.submitOnlyMaxTokens) && request2.submitOnlyMaxTokens > 0 ? Math.max(1, Math.floor(request2.submitOnlyMaxTokens)) : DEFAULT_SUBMIT_ONLY_MAX_TOKENS, submitOnlyMaxTokens = Math.min(maxTokensPerTurn, requestedSubmitOnlyMaxTokens), temperature = request2.temperature ?? DEFAULT_TEMPERATURE, topP = request2.topP ?? DEFAULT_TOP_P, streamTimeoutMs = request2.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, perTurnTimeoutMs = request2.perTurnTimeoutMs ?? DEFAULT_PER_TURN_TIMEOUT_MS, reviewTimeoutMs = request2.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS, reviewTimeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1e3)), formatGracefulTimeoutError = () => `Aborted by graceful review timeout (${reviewTimeoutSec}s)`, formatStage1CutoffError = (sec) => `Aborted by Stage 1 budget cutoff (${sec}s) to preserve Stage 2 verification`, prewarmFallbackMs = request2.staggerMs !== void 0 ? Math.max(0, request2.staggerMs) : DEFAULT_PREWARM_FALLBACK_MS, inlineDiffMaxChars = request2.inlineDiffMaxChars !== void 0 ? Math.max(0, request2.inlineDiffMaxChars) : DEFAULT_INLINE_DIFF_MAX_CHARS, enableTriage = request2.enableTriage ?? !0, enableMultiRollout = request2.enableMultiRollout ?? !0, enableTieBreaker = request2.enableTieBreaker ?? !0, strictZdr = request2.strictZdr ?? !1, staticCheck = request2.staticCheck ?? !1, minConfidence = Math.max(0, Math.min(100, request2.minConfidence ?? DEFAULT_MIN_CONFIDENCE)), finderConcurrency = Math.max(1, request2.finderConcurrency ?? DEFAULT_FINDER_CONCURRENCY), verifierConcurrency = Math.max(1, request2.verifierConcurrency ?? DEFAULT_VERIFIER_CONCURRENCY), requestedLevel = request2.level ?? "auto", normalizedExtraInstructions = request2.extraInstructions?.trim() || void 0, hasOperatorInstructions = !!normalizedExtraInstructions, emitProgress = (stage, msg, extra) => {
     let elapsedMs = Date.now() - overallStart, formatted = `[aesoteric-review +${(elapsedMs / 1e3).toFixed(1)}s] ${msg}`;
     if (request2.verbose && console.error(formatted), request2.onLog)
@@ -57858,7 +57978,7 @@ async function runAesotericReview(request2) {
     throw new ReviewAbortedError(request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason.message : "Review aborted after snapshot");
   if (snapshot.warnings.length > 0)
     for (let w of snapshot.warnings)
-      log(`WARNING: ${w}`);
+      log(w.startsWith("Hint:") ? w : `WARNING: ${w}`);
   staticCheck && (snapshot.staticAnalysis = await runStaticAnalysis({
     repoPath: request2.repoPath,
     changedFiles: snapshot.changedFiles
@@ -58010,6 +58130,7 @@ async function runAesotericReview(request2) {
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_triage"),
           shouldAbortNudge: isStopped,
           getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
+          apiKey: request2.apiKey,
           context
         }), durationMs = Date.now() - startedAt;
         emitProgress("triage", `Stage 0 Triage ${runRes.status} in ${(durationMs / 1e3).toFixed(1)}s${runRes.result ? ` (level=${runRes.result.review_level}, highRisk=${runRes.result.is_high_risk}, specialists=${runRes.result.specialists.length})` : ""}${runRes.error ? ` \u2014 ${runRes.error}` : ""}`, { agent: "Triage (Stage 0)" });
@@ -58097,6 +58218,7 @@ async function runAesotericReview(request2) {
               if (finderAbortedByCutoffSec !== void 0)
                 return formatStage1CutoffError(finderAbortedByCutoffSec);
             },
+            apiKey: request2.apiKey,
             context
           });
         } finally {
@@ -58148,6 +58270,7 @@ async function runAesotericReview(request2) {
             onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
             shouldAbortNudge: isStopped,
             getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
+            apiKey: request2.apiKey,
             context
           });
         } finally {
@@ -58194,6 +58317,7 @@ async function runAesotericReview(request2) {
           onEnterSubmitOnly: (convId) => enterSubmitOnlyMode(convId, "submit_verification"),
           shouldAbortNudge: isStopped,
           getAbortReason: () => timedOut ? formatGracefulTimeoutError() : void 0,
+          apiKey: request2.apiKey,
           context
         }), durationMs = Date.now() - startedAt;
         emitProgress("tie_breaker", `${agentLabel} ${runRes.status} in ${(durationMs / 1e3).toFixed(1)}s${runRes.result ? ` (decision=${runRes.result.decision}, confidence=${runRes.result.confidence})` : ""}${runRes.error ? ` \u2014 ${runRes.error}` : ""}`, { agent: agentLabel });
@@ -58966,10 +59090,12 @@ ${OPERATOR_INSTRUCTIONS_STAGE_REMINDER}` : spec.prompt
       `Reviewed at level \`${orch.reviewLevel}\` (${orch.specialistsCount} specialist(s) / ${finderRunsCount} Finder run(s), ${orch.clusters.length} candidate cluster(s) verified at confidence >= ${minConfidence}).`,
       `Verified ${verifiedFindings.length} finding(s): ${severityCounts.important} important, ${severityCounts.nit} nit, ${severityCounts.pre_existing} pre-existing (filtered ${dropped.length} cluster(s)).`
     ];
-    if (tieBreakersRun > 0 && summaryParts.push(`Tie-breakers arbitrated ${tieBreakersRun} contested drop(s): ${tieBreakersOverturned} overturned, ${tieBreakersConfirmed} confirmed.`), timedOutPartial) {
+    tieBreakersRun > 0 && summaryParts.push(`Tie-breakers arbitrated ${tieBreakersRun} contested drop(s): ${tieBreakersOverturned} overturned, ${tieBreakersConfirmed} confirmed.`);
+    let uniqueErrors = extractUniqueReviewErrors(errors);
+    if (timedOutPartial) {
       let timeoutSec = Math.max(1, Math.round(reviewTimeoutMs / 1e3));
       summaryParts.push(`\u26A0\uFE0F Partial Review (graceful timeout after ${timeoutSec}s): ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).`);
-    } else incompleteAgents.length > 0 && summaryParts.push(`\u26A0\uFE0F Partial Review: ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).`);
+    } else incompleteAgents.length > 0 && summaryParts.push(`\u26A0\uFE0F Partial Review: ${incompleteAgents.length} agent(s) did not complete (${incompleteAgents.join(", ")}).` + (uniqueErrors.length > 0 ? ` Error(s): ${uniqueErrors.slice(0, 3).join("; ")}.` : ""));
     let summary = summaryParts.join(" "), totalDurationMs = Date.now() - overallStart;
     emitProgress("complete", `Review finished in ${(totalDurationMs / 1e3).toFixed(1)}s (verdict=${verdict}, findings=${verifiedFindings.length}, dropped=${dropped.length}, incomplete=${incompleteAgents.length})`);
     let telemetry = {
@@ -59162,7 +59288,7 @@ async function runAgentWorkflow(request2) {
   if (request2.abortSignal?.aborted)
     throw request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason : new Error("Agent workflow aborted before start");
   let startedAt = Date.now(), repoPath = fs14.realpathSync(request2.repoPath), writeEnabled = request2.writeAuthorization?.mode === "write";
-  writeEnabled && assertWriteAuthorized(request2.writeAuthorization);
+  writeEnabled && assertWriteAuthorized(request2.writeAuthorization), assertApiKeyConfigured(request2.apiKey, request2.baseUrl ?? DEFAULT_AESOTERIC_BASE_URL);
   let headSha = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"]).catch(() => "HEAD")).trim() || "HEAD", writtenFiles = [], executedCommands = [], untrustedBlocks = [], untrustedTagNames = [];
   for (let item of request2.untrustedContext ?? []) {
     let framed = wrapUntrustedContent(item.label, item.content);
@@ -59285,6 +59411,10 @@ ${request2.prompt}` : request2.prompt, readonlyTools = (createReviewExtension({
     let recorded = submissions.get(root.id);
     if (!recorded && request2.abortSignal?.aborted)
       throw request2.abortSignal.reason instanceof Error ? request2.abortSignal.reason : new Error("Agent workflow aborted");
+    if (!recorded && settled2.status === "unanswered" && settled2.reason !== "turn_limit") {
+      let rawDetail = typeof settled2.detail == "string" ? settled2.detail.replace(/\s+/g, " ").trim() : settled2.detail && typeof settled2.detail == "object" && "message" in settled2.detail ? String(settled2.detail.message ?? "").replace(/\s+/g, " ").trim() : "", safeDetail = rawDetail ? redactActiveApiKeys(rawDetail, request2.apiKey).slice(0, 500) : "";
+      throw settled2.reason === "model_error" ? new Error(safeDetail ? `API error: ${safeDetail}` : "API error (status=unanswered, reason=model_error)") : new Error(safeDetail ? `Agent failed: ${safeDetail} (reason=${settled2.reason ?? "none"})` : `Agent ended unanswered (reason=${settled2.reason ?? "none"})`);
+    }
     let [usage, turnMetrics] = await Promise.all([
       readConversationUsage(harness, root.id, context),
       readConversationTurnMetrics(harness, root.id, context)
@@ -59724,7 +59854,7 @@ function validatePushBranch(branch, defaultBranch) {
     throw new Error(`Refusing to target protected branch '${trimmed}' via push_branch`);
   return trimmed;
 }
-function expandSecretVariants(secret) {
+function expandSecretVariants2(secret) {
   let variants = /* @__PURE__ */ new Set([secret]), encodedUri = encodeURIComponent(secret);
   encodedUri !== secret && variants.add(encodedUri);
   for (let base of [secret, `x-access-token:${secret}`]) {
@@ -59738,7 +59868,7 @@ function redactActionSecrets(text, explicitSecrets = []) {
   for (let rawSecret of explicitSecrets) {
     let secret = rawSecret?.trim();
     if (!(!secret || secret.length < 6))
-      for (let v of expandSecretVariants(secret))
+      for (let v of expandSecretVariants2(secret))
         allVariants.add(v);
   }
   for (let variant of [...allVariants].sort((a, b) => b.length - a.length))
@@ -60264,6 +60394,32 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
       skipReason: errSummary
     };
   }
+  if (!inputs.apiKey?.trim() && !isLocalhostBaseUrl(inputs.baseUrl)) {
+    let missingKeySummary = MISSING_API_KEY_ERROR_MESSAGE;
+    return logProgress(missingKeySummary), ctx.stepSummaryPath && writeStepSummary(
+      ctx.stepSummaryPath,
+      `### Aesoteric Action Failed
+
+${missingKeySummary}`,
+      secretsToRedact
+    ), ctx.outputPath && writeGitHubOutputs(
+      ctx.outputPath,
+      {
+        mode: detected.mode,
+        verdict: "skipped",
+        summary: missingKeySummary,
+        findings_count: "0"
+      },
+      secretsToRedact
+    ), {
+      exitCode: 1,
+      mode: detected.mode,
+      verdict: "skipped",
+      summary: missingKeySummary,
+      findings: [],
+      skipReason: missingKeySummary
+    };
+  }
   let baseBranch = ctx.eventPayload.pull_request?.base?.ref || ctx.eventPayload.repository?.default_branch || "main", createPrUrl = gate.pinnedPushBranch && ctx.repository ? buildCreatePrUrl({
     serverUrl: ctx.serverUrl,
     repository: ctx.repository,
@@ -60335,9 +60491,13 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
       })).url, logProgress(`Posted sticky review comment: ${commentUrl2}`);
     }
     ctx.stepSummaryPath && writeStepSummary(ctx.stepSummaryPath, safeMarkdown, secretsToRedact);
-    let breachedFailOn = !!(inputs.failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, inputs.failOn));
+    let totalReviewFailure = isTotalReviewFailure(reviewOut.report.telemetry), breachedFailOn = !!(inputs.failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, inputs.failOn)), exitCode = totalReviewFailure ? 1 : breachedFailOn ? 2 : 0;
+    if (totalReviewFailure) {
+      let counts = countFinderStatuses(reviewOut.report.telemetry), uniqueErrors = extractUniqueReviewErrors(reviewOut.report.telemetry.errors), failDetail = `Review failed: 0 of ${counts.total} Finder agent(s) completed` + (uniqueErrors.length > 0 ? ` (${uniqueErrors.slice(0, 3).join("; ")})` : "");
+      logProgress(failDetail);
+    }
     logProgress(
-      `Review completed (verdict=${reviewOut.report.verdict}, findings=${reviewOut.report.findings.length}, exitCode=${breachedFailOn ? 2 : 0})`
+      `Review completed (verdict=${reviewOut.report.verdict}, findings=${reviewOut.report.findings.length}, exitCode=${exitCode})`
     );
     let totalTurns = reviewOut.report.telemetry.agents.reduce((a, x) => a + (x.turnsCount ?? 0), 0), totalToolCalls = reviewOut.report.telemetry.agents.reduce(
       (a, x) => a + (x.toolCallsCount ?? 0),
@@ -60361,7 +60521,7 @@ ${errSummary}`, secretsToRedact), ctx.outputPath && writeGitHubOutputs(
       },
       secretsToRedact
     ), {
-      exitCode: breachedFailOn ? 2 : 0,
+      exitCode,
       mode: "review",
       verdict: reviewOut.report.verdict,
       summary: safeSummary,
@@ -60510,6 +60670,11 @@ async function main() {
       inputs,
       abortSignal: controller.signal
     });
+    if (result.exitCode === 1 && result.summary) {
+      let redactedSummary = redactActionSecrets(result.summary, rawSecrets);
+      process.stderr.write(`::error::${escapeWorkflowCommandData(redactedSummary)}
+`);
+    }
     process.exitCode = result.exitCode;
   } catch (err) {
     let elapsedSec = ((Date.now() - startedAt) / 1e3).toFixed(1), redacted = redactActionSecrets(
