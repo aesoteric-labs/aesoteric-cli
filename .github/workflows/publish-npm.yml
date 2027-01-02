@@ -161,8 +161,8 @@ jobs:
             esac
             test -f "dist-tarballs/${tgz}"
           done
-          npm publish "dist-tarballs/${CORE_TGZ}" --access public --dry-run
-          npm publish "dist-tarballs/${CLI_TGZ}" --access public --dry-run
+          npm publish "./dist-tarballs/${CORE_TGZ}" --access public --dry-run
+          npm publish "./dist-tarballs/${CLI_TGZ}" --access public --dry-run
 
   publish:
     needs: verify
@@ -243,7 +243,7 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             PROVENANCE_ARGS+=(--provenance)
           fi
-          npm publish "dist-tarballs/${CORE_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
+          npm publish "./dist-tarballs/${CORE_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
 
       - name: Wait for @aesoteric/core to propagate on npm registry
         if: steps.check_core.outputs.published == 'false'
@@ -296,4 +296,4 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             PROVENANCE_ARGS+=(--provenance)
           fi
-          npm publish "dist-tarballs/${CLI_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
+          npm publish "./dist-tarballs/${CLI_TGZ}" --access public "${PROVENANCE_ARGS[@]}"
