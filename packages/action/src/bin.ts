@@ -38,6 +38,10 @@ async function main(): Promise<void> {
       inputs,
       abortSignal: controller.signal,
     });
+    if (result.exitCode === 1 && result.summary) {
+      const redactedSummary = redactActionSecrets(result.summary, rawSecrets);
+      process.stderr.write(`::error::${escapeWorkflowCommandData(redactedSummary)}\n`);
+    }
     process.exitCode = result.exitCode;
   } catch (err) {
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);

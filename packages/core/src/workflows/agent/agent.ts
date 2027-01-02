@@ -20,16 +20,19 @@ import {
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { runReadOnlyGit, wrapUntrustedContent } from "../../core/context/snapshot.js";
 import {
+  DEFAULT_AESOTERIC_BASE_URL,
   DEFAULT_EFFORT,
   DEFAULT_MAX_TOKENS,
   DEFAULT_PER_TURN_TIMEOUT_MS,
   DEFAULT_STREAM_TIMEOUT_MS,
   DEFAULT_TEMPERATURE,
   DEFAULT_TOP_P,
+  assertApiKeyConfigured,
   createAesotericModels,
   mapEffortToThinkingLevel,
   readConversationTurnMetrics,
   readConversationUsage,
+  redactActiveApiKeys,
   withEphemeralHarness,
 } from "../../core/runtime/models.js";
 import type { Finding, ReasoningEffort, TokenUsageSummary } from "../../core/schema/types.js";
@@ -166,6 +169,7 @@ export async function runAgentWorkflow(
     // Hard security gate BEFORE any LLM or tool instantiation
     assertWriteAuthorized(request.writeAuthorization);
   }
+  assertApiKeyConfigured(request.apiKey, request.baseUrl ?? DEFAULT_AESOTERIC_BASE_URL);
 
   const headSha = (await runReadOnlyGit(repoPath, ["rev-parse", "HEAD"]).catch(() => "HEAD")).trim() || "HEAD";
   const writtenFiles: string[] = [];
@@ -358,6 +362,27 @@ export async function runAgentWorkflow(
         throw request.abortSignal.reason instanceof Error
           ? request.abortSignal.reason
           : new Error("Agent workflow aborted");
+      }
+      if (!recorded && settled.status === "unanswered" && settled.reason !== "turn_limit") {
+        const rawDetail =
+          typeof settled.detail === "string"
+            ? settled.detail.replace(/\s+/g, " ").trim()
+            : settled.detail && typeof settled.detail === "object" && "message" in settled.detail
+              ? String((settled.detail as { message?: unknown }).message ?? "")
+                  .replace(/\s+/g, " ")
+                  .trim()
+              : "";
+        const safeDetail = rawDetail
+          ? redactActiveApiKeys(rawDetail, request.apiKey).slice(0, 500)
+          : "";
+        if (settled.reason === "model_error") {
+          throw new Error(safeDetail ? `API error: ${safeDetail}` : "API error (status=unanswered, reason=model_error)");
+        }
+        throw new Error(
+          safeDetail
+            ? `Agent failed: ${safeDetail} (reason=${settled.reason ?? "none"})`
+            : `Agent ended unanswered (reason=${settled.reason ?? "none"})`,
+        );
       }
 
       const [usage, turnMetrics] = await Promise.all([

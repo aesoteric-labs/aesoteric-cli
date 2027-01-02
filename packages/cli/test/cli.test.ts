@@ -690,4 +690,187 @@ describe("@aesoteric/cli — OSS Boundary, Config, Write Gate & Subcommands", ()
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports --version, -v, -V, and version subcommand matching packages/cli/package.json", async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, "..", "package.json"), "utf8"),
+    ) as { version: string };
+    assert.ok(pkg.version.length > 0);
+
+    for (const argv of [["--version"], ["-v"], ["-V"], ["version"]]) {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(argv, {
+        io: { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) },
+      });
+      assert.equal(code, EXIT_OK, `Expected EXIT_OK for ${argv.join(" ")}`);
+      assert.equal(stdout.trim(), pkg.version, `Expected version ${pkg.version} for ${argv.join(" ")}`);
+      assert.equal(stderr, "");
+    }
+
+    // Verify compiled dist/bin.js reports exact version too
+    const binPath = path.resolve(import.meta.dirname, "..", "dist", "bin.js");
+    const { stdout: binOut, stderr: binErr } = await execFileAsync(process.execPath, [binPath, "--version"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(binOut.trim(), pkg.version);
+    assert.equal(binErr, "");
+  });
+
+  it("fails fast on missing API key before Stage 0, fails closed (exit 1) on 401/total finder failure, and prints untracked files hint for --uncommitted", async () => {
+    const repo = createTempRepo();
+    const emptyCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-empty-xdg-"));
+    const origKey = process.env.AESOTERIC_API_KEY;
+    const origBase = process.env.AESOTERIC_BASE_URL;
+    const origXdg = process.env.XDG_CONFIG_HOME;
+
+    delete process.env.AESOTERIC_API_KEY;
+    delete process.env.AESOTERIC_BASE_URL;
+    process.env.XDG_CONFIG_HOME = emptyCfgDir;
+
+    // 1. Missing API key fails fast with exit 1 and actionable message
+    try {
+      let missingErr = "";
+      const missingCode = await runCli(
+        ["review", "--repo", repo.repoPath, "--base", repo.baseSha, "--head", repo.headSha, "--ephemeral"],
+        { io: { stdout: () => {}, stderr: (s) => (missingErr += s) } },
+      );
+      assert.equal(missingCode, EXIT_ERROR);
+      assert.match(
+        missingErr,
+        /Missing AESOTERIC_API_KEY\. Run 'aesoteric login' or set AESOTERIC_API_KEY \(keys: https:\/\/app\.aesoteric\.ai\/keys\)/,
+      );
+
+      // 1b. Missing API key in --agent mode preserves clean stderr and emits structured NDJSON error
+      let missingAgentOut = "";
+      let missingAgentErr = "";
+      const missingAgentCode = await runCli(
+        ["review", "--repo", repo.repoPath, "--base", repo.baseSha, "--head", repo.headSha, "--agent", "--ephemeral"],
+        { io: { stdout: (s) => (missingAgentOut += s), stderr: (s) => (missingAgentErr += s) } },
+      );
+      assert.equal(missingAgentCode, EXIT_ERROR);
+      assert.equal(missingAgentErr, "");
+      const missingAgentEv = JSON.parse(missingAgentOut.trim()) as { type: string; code: string; message: string };
+      assert.equal(missingAgentEv.type, "error");
+      assert.equal(missingAgentEv.code, "MISSING_API_KEY");
+      assert.match(missingAgentEv.message, /Missing AESOTERIC_API_KEY/);
+
+      // 2. Untracked files hint in `--uncommitted --prompt-only` without API key
+      fs.writeFileSync(path.join(repo.repoPath, "src", "untracked_file.ts"), "export const u = 1;\n", "utf8");
+      let hintOut = "";
+      let hintErr = "";
+      const promptHintCode = await runCli(
+        ["review", "--repo", repo.repoPath, "--uncommitted", "--prompt-only"],
+        { io: { stdout: (s) => (hintOut += s), stderr: (s) => (hintErr += s) } },
+      );
+      assert.equal(promptHintCode, EXIT_OK);
+      assert.match(hintErr, /untracked file\(s\).*git diff HEAD.*git add/i);
+      assert.match(hintOut, /=== SYSTEM PROMPT ===/);
+
+      // 3. Localhost server without API key succeeds & also emits untracked hint in real --uncommitted run
+      const okServer = await startMockReviewServer();
+      try {
+        let localErr = "";
+        const localCode = await runCli(
+          [
+            "review",
+            "--repo",
+            repo.repoPath,
+            "--uncommitted",
+            "--base-url",
+            okServer.baseUrl,
+            "--level",
+            "quick",
+            "--ephemeral",
+          ],
+          { io: { stdout: () => {}, stderr: (s) => (localErr += s) } },
+        );
+        assert.equal(localCode, EXIT_OK);
+        assert.match(localErr, /untracked file\(s\).*git diff HEAD.*git add/i);
+      } finally {
+        okServer.close();
+      }
+
+      // 4. Upstream 401 -> 0 completed finders -> fail closed (exit 1) in BOTH normal & --agent modes, surfacing 401 error
+      const authFailServer = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(401, { "content-type": "application/json", connection: "close" });
+          res.end(JSON.stringify({ error: { message: "Invalid or revoked API key" } }));
+        });
+      });
+      await new Promise<void>((r) => authFailServer.listen(0, "127.0.0.1", r));
+      const failPort = (authFailServer.address() as { port: number }).port;
+      try {
+        let normalOut = "";
+        let normalErr = "";
+        const failCode = await runCli(
+          [
+            "review",
+            "--repo",
+            repo.repoPath,
+            "--base",
+            repo.baseSha,
+            "--head",
+            repo.headSha,
+            "--base-url",
+            `http://127.0.0.1:${failPort}/v1`,
+            "--level",
+            "quick",
+            "--no-triage",
+            "--ephemeral",
+          ],
+          { io: { stdout: (s) => (normalOut += s), stderr: (s) => (normalErr += s) } },
+        );
+        assert.equal(failCode, EXIT_ERROR, "Must exit 1 when 0 Finders complete on 401");
+        assert.match(normalOut, /401.*Invalid or revoked API key/);
+        assert.match(normalErr, /Review failed: 0 of 1 Finder agent\(s\) completed.*401.*Invalid or revoked API key/);
+
+        // --agent NDJSON mode also exits 1 and emits an error event
+        let agentOut = "";
+        let agentErr = "";
+        const agentFailCode = await runCli(
+          [
+            "review",
+            "--repo",
+            repo.repoPath,
+            "--base",
+            repo.baseSha,
+            "--head",
+            repo.headSha,
+            "--base-url",
+            `http://127.0.0.1:${failPort}/v1`,
+            "--level",
+            "quick",
+            "--no-triage",
+            "--agent",
+            "--ephemeral",
+          ],
+          { io: { stdout: (s) => (agentOut += s), stderr: (s) => (agentErr += s) } },
+        );
+        assert.equal(agentFailCode, EXIT_ERROR);
+        assert.equal(agentErr, "");
+        const ndjson = agentOut
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { type: string; message?: string; code?: string });
+        const errEv = ndjson.find((ev) => ev.type === "error");
+        assert.ok(errEv, "Expected NDJSON error event on total review failure");
+        assert.equal(errEv.code, "REVIEW_FAILED");
+        assert.match(errEv.message ?? "", /401.*Invalid or revoked API key/);
+      } finally {
+        authFailServer.close();
+      }
+    } finally {
+      if (origKey === undefined) delete process.env.AESOTERIC_API_KEY;
+      else process.env.AESOTERIC_API_KEY = origKey;
+      if (origBase === undefined) delete process.env.AESOTERIC_BASE_URL;
+      else process.env.AESOTERIC_BASE_URL = origBase;
+      if (origXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = origXdg;
+      repo.cleanup();
+      fs.rmSync(emptyCfgDir, { recursive: true, force: true });
+    }
+  });
 });

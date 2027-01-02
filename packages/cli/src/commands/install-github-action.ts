@@ -666,6 +666,7 @@ function formatInstallUsage(): string {
     "  --yes, -y                 Non-interactive mode (accept defaults without prompting)",
     "  --skip-secret             Skip setting AESOTERIC_API_KEY via gh CLI",
     "  --no-gh                   Do not invoke gh CLI (skip secret setup and PR creation)",
+    "  --no-verify               Skip live API key verification (and key lookup when no key is set)",
     "  --pr                      Create a branch, commit the workflow, push, and open a PR via gh",
     `  --branch <name>           Branch name for --pr (default: ${DEFAULT_INSTALL_BRANCH})`,
     "  --help, -h                Show this help",
@@ -674,7 +675,7 @@ function formatInstallUsage(): string {
 
 function printManualSecretInstructions(out: (s: string) => void, repoSlug: string, reason: string): void {
   out(`\nSkipping automatic GitHub secret setup: ${reason}\n`);
-  out("Set AESOTERIC_API_KEY manually using either option:\n");
+  out("Get an API key at https://app.aesoteric.ai/keys (or run `aesoteric login`), then set AESOTERIC_API_KEY:\n");
   out(`  1. Browser: https://github.com/${repoSlug}/settings/secrets/actions/new\n`);
   out(`  2. CLI:     gh secret set AESOTERIC_API_KEY --repo ${repoSlug}\n`);
 }
@@ -730,6 +731,7 @@ export async function runInstallGitHubActionCommand(
       yes: { type: "boolean", short: "y", default: false },
       "skip-secret": { type: "boolean", default: false },
       "no-gh": { type: "boolean", default: false },
+      "no-verify": { type: "boolean", default: false },
       pr: { type: "boolean", default: false },
       branch: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
@@ -781,6 +783,7 @@ export async function runInstallGitHubActionCommand(
   const dryRun = values["dry-run"] ?? false;
   const skipSecret = (values["skip-secret"] ?? false) || (values["no-gh"] ?? false);
   const noGh = values["no-gh"] ?? false;
+  const noVerify = values["no-verify"] ?? false;
 
   // Step 1 — Detect repository root & GitHub owner/repo
   const gitTop = await execCommand("git", ["rev-parse", "--show-toplevel"], {
@@ -964,29 +967,33 @@ export async function runInstallGitHubActionCommand(
     );
     apiKey = values["api-key"].trim();
     apiKeySource = "flag";
-  } else if (!values["mint-key"] && env.AESOTERIC_API_KEY?.trim()) {
-    apiKey = env.AESOTERIC_API_KEY.trim();
-    apiKeySource = "env";
-  } else if (!values["mint-key"] && savedConfig.apiKey) {
-    if (interactive && !dryRun) {
-      const hint = savedConfig.apiKey.slice(-4);
-      const choice = await prompt(
-        `Found saved Aesoteric API key (sk-…${hint}). Use it for ${repoSlug}, or mint a dedicated key in your browser? [Y=use saved / m=mint dedicated]: `,
-      );
-      if (choice.trim().toLowerCase() === "m" || choice.trim().toLowerCase() === "mint") {
-        apiKey = undefined;
+  } else if (!(skipSecret && noVerify && !values["mint-key"])) {
+    if (!values["mint-key"] && env.AESOTERIC_API_KEY?.trim()) {
+      apiKey = env.AESOTERIC_API_KEY.trim();
+      apiKeySource = "env";
+    } else if (!values["mint-key"] && savedConfig.apiKey) {
+      if (interactive && !dryRun && !noVerify && !skipSecret) {
+        const hint = savedConfig.apiKey.slice(-4);
+        const choice = await prompt(
+          `Found saved Aesoteric API key (sk-…${hint}). Use it for ${repoSlug}, or mint a dedicated key in your browser? [Y=use saved / m=mint dedicated]: `,
+        );
+        if (choice.trim().toLowerCase() === "m" || choice.trim().toLowerCase() === "mint") {
+          apiKey = undefined;
+        } else {
+          apiKey = savedConfig.apiKey;
+          apiKeySource = "config";
+        }
       } else {
         apiKey = savedConfig.apiKey;
         apiKeySource = "config";
       }
-    } else {
-      apiKey = savedConfig.apiKey;
-      apiKeySource = "config";
     }
   }
 
   if (!apiKey) {
     if (dryRun) {
+      apiKeySource = "none";
+    } else if ((skipSecret || noVerify) && !values["mint-key"]) {
       apiKeySource = "none";
     } else if (!interactive && !values["mint-key"]) {
       throw new Error(
@@ -1045,9 +1052,9 @@ export async function runInstallGitHubActionCommand(
     }
   }
 
-  // Verify the API key via GET /v1/account (with core /v1/key fallback)
+  // Verify the API key via GET /v1/account (with core /v1/key fallback) unless --no-verify
   let accountInfo: AccountInfoResult | undefined;
-  if (apiKey) {
+  if (apiKey && !noVerify) {
     try {
       accountInfo = await fetchAccountInfo({
         apiKey,
@@ -1086,8 +1093,18 @@ export async function runInstallGitHubActionCommand(
   if (dryRun) {
     out(`\n[dry-run] Repository: ${repoSlug}\n`);
     if (apiKeySource === "none") {
+      if (skipSecret || noVerify) {
+        out(
+          `[dry-run] Auth: No API key configured — skipping key lookup and verification (${noVerify ? "--no-verify" : "--skip-secret / --no-gh"})\n`,
+        );
+      } else {
+        out(
+          `[dry-run] Auth: No API key found — would start 1-click browser login at ${endpoints.originBase}/auth/cli/device and verify via ${endpoints.accountUrl}\n`,
+        );
+      }
+    } else if (noVerify) {
       out(
-        `[dry-run] Auth: No API key found — would start 1-click browser login at ${endpoints.originBase}/auth/cli/device and verify via ${endpoints.accountUrl}\n`,
+        `[dry-run] Auth: Using API key from ${apiKeySource} (live verification skipped via --no-verify)\n`,
       );
     } else {
       out(
@@ -1103,6 +1120,8 @@ export async function runInstallGitHubActionCommand(
     }
     if (skipSecret) {
       out(`[dry-run] Secret: Would skip setting AESOTERIC_API_KEY via gh CLI (--skip-secret / --no-gh)\n`);
+    } else if (apiKeySource === "none" && noVerify) {
+      out(`[dry-run] Secret: Would skip setting AESOTERIC_API_KEY via gh CLI (no API key configured; --no-verify)\n`);
     } else {
       out(
         `[dry-run] Secret: Would set AESOTERIC_API_KEY on ${repoSlug} via \`gh secret set AESOTERIC_API_KEY --repo ${repoSlug}\` (piped via stdin)\n`,
@@ -1128,6 +1147,8 @@ export async function runInstallGitHubActionCommand(
 
   if (skipSecret) {
     printManualSecretInstructions(out, repoSlug, "disabled via --skip-secret / --no-gh.");
+  } else if (!apiKey) {
+    printManualSecretInstructions(out, repoSlug, "no API key configured (--no-verify).");
   } else {
     const ghAccess = await checkGhAccess(apiKey ?? "");
     if (!ghAccess.ok) {
@@ -1323,7 +1344,9 @@ export async function runInstallGitHubActionCommand(
     out(`  1. Commit and push ${safeTarget.relativePath} to your default branch.\n`);
     if (!secretConfigured) {
       out(
-        `  2. Add AESOTERIC_API_KEY at https://github.com/${repoSlug}/settings/secrets/actions/new\n`,
+        `  2. Get an API key at https://app.aesoteric.ai/keys and add AESOTERIC_API_KEY:\n` +
+          `     gh secret set AESOTERIC_API_KEY --repo ${repoSlug}\n` +
+          `     (or in browser: https://github.com/${repoSlug}/settings/secrets/actions/new)\n`,
       );
       out("  3. Open a pull request or comment `@aesoteric` on a PR to trigger a review.\n");
     } else {

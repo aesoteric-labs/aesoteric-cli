@@ -24,12 +24,15 @@ import {
   LOCAL_TENANT_SCOPE,
   LocalSqliteStore,
   UltrareviewBundleContextSource,
+  assertApiKeyConfigured,
   assertWriteAuthorized,
   buildFixFindingsPrompt,
   buildSharedUserPrPrefix,
   buildTrustedSystemPrompt,
   canonicalFindingToPipeline,
+  countFinderStatuses,
   createLocalWriteAuthorization,
+  extractUniqueReviewErrors,
   fetchAccountInfo,
   formatAccountInfo,
   formatAgentNdjsonEvent,
@@ -38,6 +41,7 @@ import {
   generateThreatModel,
   hasFindingsAtOrAboveSeverity,
   isFindingSeverity,
+  isTotalReviewFailure,
   redactApiKey,
   remediateFindings,
   resolveAccountEndpoints,
@@ -67,6 +71,7 @@ import {
 } from "./install-github-action.js";
 
 export type CliSubcommand =
+  | "version"
   | "login"
   | "account"
   | "whoami"
@@ -84,6 +89,7 @@ export type CliSubcommand =
   | "triage-alert";
 
 export const CLI_SUBCOMMANDS: readonly CliSubcommand[] = [
+  "version",
   "login",
   "account",
   "whoami",
@@ -100,6 +106,25 @@ export const CLI_SUBCOMMANDS: readonly CliSubcommand[] = [
   "remediate",
   "triage-alert",
 ];
+
+let cachedCliVersion: string | undefined;
+
+export function getCliVersion(): string {
+  if (cachedCliVersion !== undefined) return cachedCliVersion;
+  try {
+    const pkgUrl = new URL("../../package.json", import.meta.url);
+    const raw = fs.readFileSync(pkgUrl, "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      cachedCliVersion = parsed.version.trim();
+      return cachedCliVersion;
+    }
+  } catch {
+    // Fallback if package.json cannot be read
+  }
+  cachedCliVersion = "0.0.0";
+  return cachedCliVersion;
+}
 
 export interface CliIo {
   stdout?: (chunk: string) => void;
@@ -186,8 +211,10 @@ export function formatUnifiedHelp(): string {
     "",
     "Usage:",
     "  aesoteric <command> [options]",
+    "  aesoteric --version | -v | -V",
     "",
     "Commands:",
+    "  version                            Print CLI version (--version, -v, -V)",
     "  login                              Sign in via 1-click browser login or save API key (~/.config/aesoteric/config.json)",
     "  account [--json] [--api-key <key>] [--base-url <url>]",
     "                                     Inspect active account, bound staking wallet, daily allowance, and billing status",
@@ -803,6 +830,11 @@ async function runReviewCommand(
       if (!snap.prSnapshot) {
         throw new Error("Unable to build prompt snapshot for target.");
       }
+      if (!values.agent && snap.prSnapshot.warnings.length > 0) {
+        for (const warning of snap.prSnapshot.warnings) {
+          errOut(`${warning}\n`);
+        }
+      }
       const inlineMax =
         parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 }) ??
         DEFAULT_INLINE_DIFF_MAX_CHARS;
@@ -820,14 +852,36 @@ async function runReviewCommand(
     model: values.model,
     effort: values.effort as ReasoningEffort | undefined,
   });
+  const level = parseLevel(values.level);
   const unifiedEffort = parseEffort(values.effort, effective.effort);
   const finderEffort = parseEffort(values["finder-effort"], unifiedEffort);
   const verifierEffort = parseEffort(values["verifier-effort"], unifiedEffort);
-
-  const store = values.ephemeral ? undefined : new LocalSqliteStore();
+  const minConfidence = parsePositiveIntFlag("--min-confidence", values["min-confidence"], { min: 0, max: 100 });
+  const finderConcurrency = parsePositiveIntFlag("--finder-concurrency", values["finder-concurrency"], { min: 1, max: 64 });
+  const verifierConcurrency = parsePositiveIntFlag("--verifier-concurrency", values["verifier-concurrency"], { min: 1, max: 64 });
+  const maxTokensPerTurn = parsePositiveIntFlag("--max-tokens", values["max-tokens"], { min: 1 });
+  const maxTurnsFinder = parsePositiveIntFlag("--max-turns-finder", values["max-turns-finder"], { min: 1, max: 5000 });
+  const maxTurnsVerifier = parsePositiveIntFlag("--max-turns-verifier", values["max-turns-verifier"], { min: 1, max: 5000 });
+  const inlineDiffMaxChars = parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 });
+  const perTurnTimeoutMs = parsePositiveIntFlag("--per-turn-timeout-ms", values["per-turn-timeout-ms"], { min: 1 });
+  const streamTimeoutMs = parsePositiveIntFlag("--stream-timeout-ms", values["stream-timeout-ms"], { min: 1 });
+  const reviewTimeoutMs = parsePositiveIntFlag("--timeout-ms", values["timeout-ms"], { min: 1 });
+  const staggerMs = parsePositiveIntFlag("--stagger-ms", values["stagger-ms"], { min: 0 });
   const emitAgent = (ev: Parameters<typeof formatAgentNdjsonEvent>[0]) => {
     if (values.agent) out(formatAgentNdjsonEvent(ev));
   };
+  try {
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
+  } catch (err) {
+    if (values.agent) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emitAgent({ type: "error", message: msg, code: "MISSING_API_KEY" });
+      return EXIT_ERROR;
+    }
+    throw err;
+  }
+
+  const store = values.ephemeral ? undefined : new LocalSqliteStore();
 
   try {
     const sessionId = values.session?.trim() || `rev-${Date.now().toString(36)}`;
@@ -848,21 +902,21 @@ async function runReviewCommand(
       apiKey: effective.apiKey,
       modelId: effective.model,
       baseUrl: effective.baseUrl,
-      level: parseLevel(values.level),
+      level,
       effort: unifiedEffort,
       finderEffort,
       verifierEffort,
-      minConfidence: parsePositiveIntFlag("--min-confidence", values["min-confidence"], { min: 0, max: 100 }),
-      finderConcurrency: parsePositiveIntFlag("--finder-concurrency", values["finder-concurrency"], { min: 1, max: 64 }),
-      verifierConcurrency: parsePositiveIntFlag("--verifier-concurrency", values["verifier-concurrency"], { min: 1, max: 64 }),
-      maxTokensPerTurn: parsePositiveIntFlag("--max-tokens", values["max-tokens"], { min: 1 }),
-      maxTurnsFinder: parsePositiveIntFlag("--max-turns-finder", values["max-turns-finder"], { min: 1, max: 5000 }),
-      maxTurnsVerifier: parsePositiveIntFlag("--max-turns-verifier", values["max-turns-verifier"], { min: 1, max: 5000 }),
-      inlineDiffMaxChars: parsePositiveIntFlag("--inline-diff-max-chars", values["inline-diff-max-chars"], { min: 0 }),
-      perTurnTimeoutMs: parsePositiveIntFlag("--per-turn-timeout-ms", values["per-turn-timeout-ms"], { min: 1 }),
-      streamTimeoutMs: parsePositiveIntFlag("--stream-timeout-ms", values["stream-timeout-ms"], { min: 1 }),
-      reviewTimeoutMs: parsePositiveIntFlag("--timeout-ms", values["timeout-ms"], { min: 1 }),
-      staggerMs: parsePositiveIntFlag("--stagger-ms", values["stagger-ms"], { min: 0 }),
+      minConfidence,
+      finderConcurrency,
+      verifierConcurrency,
+      maxTokensPerTurn,
+      maxTurnsFinder,
+      maxTurnsVerifier,
+      inlineDiffMaxChars,
+      perTurnTimeoutMs,
+      streamTimeoutMs,
+      reviewTimeoutMs,
+      staggerMs,
       enableTriage: !values["no-triage"],
       enableMultiRollout: !values["no-multi-rollout"],
       enableTieBreaker: !values["no-tie-breaker"],
@@ -870,6 +924,20 @@ async function runReviewCommand(
       staticCheck: values["static-check"] ?? false,
       strictZdr: values["strict-zdr"] ?? false,
       abortSignal,
+      onProgress: (ev) => {
+        if (ev.stage === "init" && ev.message.startsWith("Hint:")) {
+          if (values.agent) {
+            emitAgent({
+              type: "progress",
+              stage: ev.stage,
+              message: ev.message,
+              timestamp: new Date().toISOString(),
+            });
+          } else {
+            errOut(`${ev.message}\n`);
+          }
+        }
+      },
       verbose: values.verbose ?? false,
     });
 
@@ -1004,6 +1072,21 @@ async function runReviewCommand(
       );
     }
 
+    if (isTotalReviewFailure(reviewOut.report.telemetry)) {
+      const counts = countFinderStatuses(reviewOut.report.telemetry);
+      const uniqueErrors = extractUniqueReviewErrors(reviewOut.report.telemetry.errors);
+      const failMsg =
+        `Review failed: 0 of ${counts.total} Finder agent(s) completed` +
+        (uniqueErrors.length > 0 ? ` (${uniqueErrors.slice(0, 3).join("; ")})` : "") +
+        ".";
+      if (values.agent) {
+        emitAgent({ type: "error", message: failMsg, code: "REVIEW_FAILED" });
+      } else {
+        errOut(`Error: ${failMsg}\n`);
+      }
+      return EXIT_ERROR;
+    }
+
     if (failOn && hasFindingsAtOrAboveSeverity(reviewOut.report.findings, failOn)) {
       return EXIT_FAIL_ON;
     }
@@ -1086,6 +1169,7 @@ async function runUltrareviewCommand(
     model: values.model,
     effort: values.effort as ReasoningEffort | undefined,
   });
+  assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
   const store = values.ephemeral ? undefined : new LocalSqliteStore();
   try {
     const ultraOut = await runUltrareviewWorkflow({
@@ -1112,6 +1196,17 @@ async function runUltrareviewCommand(
       out(JSON.stringify(ultraOut.report, null, 2) + "\n");
     } else {
       out(ultraOut.report.markdown + "\n");
+    }
+
+    if (isTotalReviewFailure(ultraOut.report.telemetry)) {
+      const counts = countFinderStatuses(ultraOut.report.telemetry);
+      const uniqueErrors = extractUniqueReviewErrors(ultraOut.report.telemetry.errors);
+      const failMsg =
+        `Review failed: 0 of ${counts.total} Finder agent(s) completed` +
+        (uniqueErrors.length > 0 ? ` (${uniqueErrors.slice(0, 3).join("; ")})` : "") +
+        ".";
+      errOut(`Error: ${failMsg}\n`);
+      return EXIT_ERROR;
     }
 
     if (failOn && hasFindingsAtOrAboveSeverity(ultraOut.report.findings, failOn)) {
@@ -1170,6 +1265,7 @@ async function runAgentCommand(
     model: values.model,
     effort: values.effort as ReasoningEffort | undefined,
   });
+  assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
 
   const result = await runAgentWorkflow({
     repoPath: path.resolve(values.repo ?? process.cwd()),
@@ -1247,6 +1343,7 @@ async function runFixCommand(
       model: values.model,
       effort: values.effort as ReasoningEffort | undefined,
     });
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
 
     const res = await runAgentWorkflow({
       repoPath: path.resolve(values.repo ?? process.cwd()),
@@ -1299,6 +1396,7 @@ async function runSecuritySubcommand(
       return EXIT_OK;
     }
     const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
     const result = await generateThreatModel({
       repoPath: path.resolve(values.repo ?? process.cwd()),
       headSha: values.head,
@@ -1349,6 +1447,7 @@ async function runSecuritySubcommand(
       return EXIT_OK;
     }
     const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
     const result = await scanRepository({
       repoPath: path.resolve(values.repo ?? process.cwd()),
       headSha: values.head,
@@ -1405,6 +1504,7 @@ async function runSecuritySubcommand(
       "path" in f ? f : canonicalFindingToPipeline(f),
     );
     const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
     const report = await validateFindingsInSandbox({
       repoPath: path.resolve(values.repo ?? process.cwd()),
       headSha: values.head,
@@ -1465,6 +1565,7 @@ async function runSecuritySubcommand(
         ? (parsed as unknown as SandboxValidationReport)
         : undefined);
     const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+    assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
     const report = await remediateFindings({
       repoPath: path.resolve(values.repo ?? process.cwd()),
       headSha: values.head,
@@ -1516,6 +1617,7 @@ async function runSecuritySubcommand(
   }
   if (!values.alert) throw new Error("--alert <file> is required for `triage-alert`.");
   const effective = resolveEffectiveSettings({ baseUrl: values["base-url"], model: values.model });
+  assertApiKeyConfigured(effective.apiKey, effective.baseUrl);
   const report = await triageExternalAlert({
     repoPath: path.resolve(values.repo ?? process.cwd()),
     headSha: values.head,
@@ -1564,6 +1666,26 @@ export async function runCli(
   process.on("SIGTERM", onSignal);
 
   try {
+    if (
+      argv.length === 1 &&
+      (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "-V")
+    ) {
+      out(`${getCliVersion()}\n`);
+      return EXIT_OK;
+    }
+    if (subcommand === "version") {
+      const { values } = parseArgs({
+        args: rest,
+        options: { help: { type: "boolean", short: "h", default: false } },
+        strict: true,
+      });
+      if (values.help) {
+        out("Usage: aesoteric version\n       aesoteric --version | -v | -V\n");
+        return EXIT_OK;
+      }
+      out(`${getCliVersion()}\n`);
+      return EXIT_OK;
+    }
     if (subcommand === "login") {
       return await runLoginCommand(rest, io, combinedSignal, options?.loginDeps);
     }

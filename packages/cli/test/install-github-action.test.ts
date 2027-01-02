@@ -1296,4 +1296,123 @@ describe("@aesoteric/cli — install-github-action end-to-end flows", () => {
       fs.rmSync(cfgDir, { recursive: true, force: true });
     }
   });
+
+  it("writes workflow without a live API key when --skip-secret, --no-gh, or --no-verify is passed and prints manual secret + keys instructions", async () => {
+    for (const flags of [
+      ["--skip-secret", "--no-gh", "--yes"],
+      ["--no-gh"],
+      ["--skip-secret", "--yes"],
+      ["--no-verify", "--yes"],
+    ]) {
+      const repo = createTempGitRepo("https://github.com/acme/offline-install.git");
+      const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-offline-cfg-"));
+      const cfgPath = path.join(cfgDir, "config.json");
+      let fetchCalled = false;
+      let ghCalled = false;
+      let browserCalled = false;
+      let stdout = "";
+
+      try {
+        const code = await runInstallGitHubActionCommand(
+          [...flags, "--config", cfgPath],
+          { stdout: (s) => (stdout += s), stderr: () => {} },
+          undefined,
+          {
+            cwd: repo.repoPath,
+            env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+            execCommand: async (file, args, opts) => {
+              if (file === "git") return defaultExecCommand(file, args, opts);
+              ghCalled = true;
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+            fetchImpl: async () => {
+              fetchCalled = true;
+              return jsonResponse(500, { error: "must not call network" });
+            },
+            openBrowserImpl: () => {
+              browserCalled = true;
+              return true;
+            },
+            isTTY: true,
+          },
+        );
+
+        assert.equal(code, EXIT_OK, `Expected EXIT_OK for flags [${flags.join(" ")}]`);
+        assert.equal(fetchCalled, false, `Must skip network verification for [${flags.join(" ")}]`);
+        assert.equal(ghCalled, false, `Must not call gh for [${flags.join(" ")}] without key`);
+        assert.equal(browserCalled, false, `Must not launch browser for [${flags.join(" ")}]`);
+
+        const wfPath = path.join(repo.repoPath, ".github", "workflows", "aesoteric-review.yml");
+        assert.equal(fs.existsSync(wfPath), true, `Workflow must be written for [${flags.join(" ")}]`);
+        assert.match(fs.readFileSync(wfPath, "utf8"), /aesoteric-labs\/aesoteric-action@v1/);
+        assert.match(stdout, /gh secret set AESOTERIC_API_KEY --repo acme\/offline-install/);
+        assert.match(stdout, /https:\/\/app\.aesoteric\.ai\/keys/);
+      } finally {
+        repo.cleanup();
+        fs.rmSync(cfgDir, { recursive: true, force: true });
+      }
+    }
+
+    // --no-verify with an existing API key (WITHOUT --skip-secret) skips live verification while STILL setting GitHub secret via stdin
+    const repoWithKey = createTempGitRepo("https://github.com/acme/noverify-key.git");
+    const cfgDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "aesoteric-noverify-cfg-"));
+    const cfgPath2 = path.join(cfgDir2, "config.json");
+    let fetchCalledWithKey = false;
+    let pipedNoVerifySecret = "";
+    try {
+      const code = await runInstallGitHubActionCommand(
+        ["--no-verify", "--yes", "--config", cfgPath2],
+        { stdout: () => {}, stderr: () => {} },
+        undefined,
+        {
+          cwd: repoWithKey.repoPath,
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", AESOTERIC_API_KEY: "sk-unverified-key-9999" },
+          execCommand: async (file, args, opts) => {
+            if (file === "git") return defaultExecCommand(file, args, opts);
+            if (file === "gh" && args[0] === "secret" && args[1] === "set") {
+              pipedNoVerifySecret = opts?.stdin ?? "";
+            }
+            return { exitCode: 0, stdout: "ok", stderr: "" };
+          },
+          fetchImpl: async () => {
+            fetchCalledWithKey = true;
+            return jsonResponse(401, { error: "should not verify" });
+          },
+          isTTY: false,
+        },
+      );
+      assert.equal(code, EXIT_OK);
+      assert.equal(fetchCalledWithKey, false);
+      assert.equal(pipedNoVerifySecret, "sk-unverified-key-9999");
+      assert.equal(
+        fs.existsSync(path.join(repoWithKey.repoPath, ".github", "workflows", "aesoteric-review.yml")),
+        true,
+      );
+
+      // --no-verify --dry-run without an API key accurately reports skipping gh secret set
+      let dryOut = "";
+      const dryCode = await runInstallGitHubActionCommand(
+        ["--no-verify", "--dry-run", "--config", cfgPath2],
+        { stdout: (s) => (dryOut += s), stderr: () => {} },
+        undefined,
+        {
+          cwd: repoWithKey.repoPath,
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          execCommand: async (file, args, opts) => {
+            if (file === "git") return defaultExecCommand(file, args, opts);
+            throw new Error("gh must not run in dry-run");
+          },
+          fetchImpl: async () => {
+            throw new Error("fetch must not run in dry-run with --no-verify");
+          },
+          isTTY: false,
+        },
+      );
+      assert.equal(dryCode, EXIT_OK);
+      assert.match(dryOut, /\[dry-run\] Secret: Would skip setting AESOTERIC_API_KEY via gh CLI \(no API key configured; --no-verify\)/);
+    } finally {
+      repoWithKey.cleanup();
+      fs.rmSync(cfgDir2, { recursive: true, force: true });
+    }
+  });
 });
